@@ -1229,6 +1229,7 @@ fn stage_button(ui: &mut Ui, p: &Pal, name: &str, sub: &str, dot: Color32, on: b
     let sub_g = ui.painter().layout(sub.to_string(), body(12.0), p.muted, wd - 40.0);
     let h = 22.0 + sub_g.size().y + 16.0;
     let (r, resp) = ui.allocate_exact_size(Vec2::new(wd, h), if enabled { Sense::click() } else { Sense::hover() });
+    crate::record::note(ui, name, r);
     let pa = ui.painter();
     let fill = if on || (resp.hovered() && enabled) { p.panel2 } else { p.panel };
     pa.rect(r, 10.0, fill, Stroke::new(1.0, if on { p.accent } else { p.line }), StrokeKind::Inside);

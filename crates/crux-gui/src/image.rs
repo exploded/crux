@@ -37,6 +37,10 @@ pub enum Depth {
 pub struct ImageUi {
     pub targets: Vec<Target>,
     targets_key: String,
+    /// The masters' sizes and times, and when they were last looked at: a
+    /// rerun that restacks the same masters keeps their number.
+    masters_stamp: String,
+    stamp_at: Option<std::time::Instant>,
     pub sel: usize,
     pub recipe: Option<Recipe>,
     /// What the values are compared with, and what to call it.
@@ -174,6 +178,8 @@ impl Default for ImageUi {
         ImageUi {
             targets: Vec::new(),
             targets_key: String::new(),
+            masters_stamp: String::new(),
+            stamp_at: None,
             sel: 0,
             recipe: None,
             base: None,
@@ -326,6 +332,17 @@ fn on_disk(t: &Target, out: &std::path::Path, r: &Recipe) -> Option<render::Writ
     Some(render::Written { fits: fits.is_file().then_some(fits), xisf, png, jpg, preview: dir.join("preview.png"), recipe: dir.join("recipe.toml"), seconds: f64::NAN, width: l.width, height: l.height })
 }
 
+/// Every target's masters by size and modified time.
+fn masters_stamp(targets: &[Target]) -> String {
+    let mut s = String::new();
+    for m in targets.iter().flat_map(|t| &t.masters) {
+        let md = std::fs::metadata(&m.path).ok();
+        let t = md.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        s.push_str(&format!("{}|{}|{t};", m.path.display(), md.map_or(0, |m| m.len())));
+    }
+    s
+}
+
 /// The recipe as written: named after its preset when it has no name.
 fn named(r: &Recipe) -> Recipe {
     let mut r = r.clone();
@@ -456,6 +473,28 @@ pub fn load(a: &mut UiState, s: &Session) {
         img.recipe = None;
         img.prepared = None;
         img.prep_key.clear();
+        img.masters_stamp = masters_stamp(&img.targets);
+        img.stamp_at = Some(std::time::Instant::now());
+    }
+    // Masters restacked (more lights, other settings): the same number of
+    // them, so the key above doesn't change. Prepare again and check the
+    // saved image against them; the recipe as edited stays.
+    let busy = a.stack.running.is_some() || a.stack.mos.running.is_some() || img.writing;
+    if !busy && img.stamp_at.is_none_or(|t| t.elapsed().as_secs_f64() >= 1.0) {
+        img.stamp_at = Some(std::time::Instant::now());
+        let stamp = masters_stamp(&img.targets);
+        if stamp != img.masters_stamp {
+            img.masters_stamp = stamp;
+            img.targets = render::targets(&out);
+            if img.sel >= img.targets.len() {
+                img.sel = 0;
+            }
+            img.prep_key.clear();
+            if let (Some(t), Some(r)) = (img.target().cloned(), img.recipe.clone()) {
+                img.written = on_disk(&t, &out, &r).map(Ok);
+                img.written_with = img.written.is_some().then(|| recipe_sig(&r));
+            }
+        }
     }
     let Some(t) = img.target().cloned() else { return };
     let names = t.channels();
@@ -1411,6 +1450,7 @@ fn tiles(ui: &mut Ui, a: &mut UiState, p: &Pal) {
             let wd = 150.0;
             let ht = wd * th as f32 / tw as f32;
             let (r, resp) = ui.allocate_exact_size(Vec2::new(wd, ht + 22.0), Sense::click());
+            crate::record::note(ui, name, r);
             let on = *name == cur;
             let pa = ui.painter();
             let ir = Rect::from_min_size(r.min, Vec2::new(wd, ht));
@@ -1452,9 +1492,15 @@ fn slider_d(ui: &mut Ui, p: &Pal, label: &str, v: &mut f64, range: std::ops::Ran
             }
             r
         } else {
-            ui.add(egui::Slider::new(v, range).fixed_decimals(decimals + 1).smart_aim(false)).on_hover_text(help)
+            ui.add(egui::Slider::new(v, range.clone()).fixed_decimals(decimals + 1).smart_aim(false)).on_hover_text(help)
         };
-        let _ = s;
+        if crate::record::active() {
+            // The rect egui's slider geometry uses: the slider's own allocation,
+            // first in the row, before the number field joined it.
+            let thick = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+            let rail = Rect::from_min_size(Pos2::new(s.rect.left(), s.rect.center().y - thick / 2.0), Vec2::new(SLIDER_WIDTH, thick));
+            crate::record::note_slider(ui, label, s.rect, rail, *range.start(), *range.end(), *v);
+        }
         if w::source(ui, p, (*v - base).abs() > 1e-9, base_label) {
             *v = base;
         }
@@ -1643,7 +1689,8 @@ fn enhance_settings(ui: &mut Ui, img: &mut ImageUi, p: &Pal, r: &mut Recipe, bas
     }
     // Noise.
     ui.horizontal(|ui| {
-        ui.add_enabled_ui(avail[ix].0.is_ok(), |ui| ui.checkbox(&mut e.denoise, "Remove noise"));
+        let r = ui.add_enabled_ui(avail[ix].0.is_ok(), |ui| ui.checkbox(&mut e.denoise, "Remove noise")).inner;
+        crate::record::note(ui, "Remove noise", r.rect);
         w::reset(ui, p, &mut e.denoise, &be.denoise, base_label);
     });
     if let Err(why) = &avail[ix].0 {
@@ -1731,7 +1778,8 @@ fn settings(ui: &mut Ui, a: &mut UiState, p: &Pal) {
             }
             if depth != Depth::Auto {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut r.gradient.enabled, "Remove gradients");
+                    let c = ui.checkbox(&mut r.gradient.enabled, "Remove gradients");
+                    crate::record::note(ui, "Remove gradients", c.rect);
                     w::reset(ui, p, &mut r.gradient.enabled, &base.gradient.enabled, &base_label);
                 });
                 ui.horizontal(|ui| {

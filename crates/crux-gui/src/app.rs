@@ -201,6 +201,8 @@ pub struct App {
     drawer: bool,
     g_at: Option<f64>,
     shot: Option<Shot>,
+    /// Recording harness (`CRUX_GUI_RECORD`): starts where the shot would be taken.
+    rec: Option<crate::record::Recorder>,
     /// The move waiting for confirmation (the app's only modal).
     confirm: Option<crate::organise::Request>,
     /// A move in progress: (done, total, last file).
@@ -308,6 +310,7 @@ impl App {
             g_at: None,
             confirm: None,
             moving: None,
+            rec: if shot.is_some() { crate::record::Recorder::from_env() } else { None },
             shot,
             args,
         };
@@ -641,6 +644,75 @@ impl App {
         }
     }
 
+    /// One harness action for the Stack page and the background jobs (from
+    /// `CRUX_GUI_OPTS`, or a recording script's `opt` step).
+    fn stack_opt(&mut self, x: &str, ctx: &egui::Context) {
+        // Stack: stack-stage:<calibrate|cosmetic|register|solve|integrate>;
+        // CRUX_GUI_SEL picks the frame; stack-master:<n>, stack-map:<low|high>.
+        if let Some(st) = x.strip_prefix("stack-stage:").and_then(crate::stack::Stage::parse) {
+            self.ui.stack.stage = st;
+        }
+        if let Some(n) = x.strip_prefix("stack-master:").and_then(|n| n.parse::<usize>().ok()) {
+            self.ui.stack.istack = n;
+        }
+        match x {
+            "stack-map:low" => self.ui.stack.imap = 1,
+            "stack-map:high" => self.ui.stack.imap = 2,
+            // Image stages: img-preset:<name>, img-target:<n>, img-view:<f>, img-fold, img-model,
+            // img-chan:<n>, img-expert, img-auto, img-write, img-run (the step list's button).
+            "img-model" => self.ui.stack.img.gmodel = true,
+            "img-expert" => self.ui.stack.img.depth = crate::image::Depth::Expert,
+            "img-auto" => self.ui.stack.img.depth = crate::image::Depth::Auto,
+            "img-write" => self.ui.stack.img.pending_write = true,
+            "img-run" => self.ui.stack.img.pending_run = true,
+            "img-whole" => self.ui.stack.img.sview = 0,
+            "img-starless" => self.ui.stack.img.sview = 2,
+            // Sharpen and denoise stage: turn steps on, show the corner.
+            "enh-denoise" => self.ui.stack.img.pending_enhance.push("denoise"),
+            "enh-correct" => self.ui.stack.img.pending_enhance.push("correct"),
+            "enh-tighten" => self.ui.stack.img.pending_enhance.push("tighten"),
+            "enh-corner" => self.ui.stack.img.ewhere = 1,
+            // Crop and save stage: trim the empty edges.
+            "img-autocrop" => self.ui.stack.img.pending_autocrop = true,
+            // Turn the picture a quarter turn clockwise.
+            "img-turn" => self.ui.stack.img.pending_turn = true,
+            // Milestone 14: mos-run assembles the mosaic; auto-estimate
+            // and auto-run start the Autopilot on Home; watch starts the watcher.
+            "mos-run" => self.ui.stack.mos.pending_run = true,
+            "auto-estimate" => self.ui.bg.auto.pending = Some(false),
+            "auto-run" => self.ui.bg.auto.pending = Some(true),
+            // Refresh calibration library (Home), then reopen.
+            "lib-refresh" => {
+                if let Some(s) = &self.session {
+                    let cfg = s.cfg.clone();
+                    crate::auto::start_refresh(&mut self.ui, &cfg, ctx);
+                }
+            }
+            "watch" => {
+                if let Some(s) = &self.session {
+                    let (root, cfg) = (s.root.clone(), s.cfg.clone());
+                    crate::auto::start_watch(&mut self.ui, &root, &cfg, ctx);
+                }
+            }
+            _ => {}
+        }
+        if let Some(n) = x.strip_prefix("img-preset:") {
+            self.ui.stack.img.pending_preset = Some(n.to_string());
+        }
+        if let Some(f) = x.strip_prefix("img-view:").and_then(|f| f.parse::<f32>().ok()) {
+            self.ui.stack.img.set_view_frac(f);
+        }
+        if x == "img-fold" {
+            self.ui.stack.img.fold_presets();
+        }
+        if let Some(n) = x.strip_prefix("img-chan:").and_then(|n| n.parse::<usize>().ok()) {
+            self.ui.stack.img.gchan = n;
+        }
+        if let Some(n) = x.strip_prefix("img-target:").and_then(|n| n.parse::<usize>().ok()) {
+            self.ui.stack.img.sel = n;
+        }
+    }
+
     fn shot_step(&mut self, ctx: &egui::Context) {
         let Some(sh) = &mut self.shot else { return };
         if sh.done.load(Ordering::Relaxed) {
@@ -731,68 +803,10 @@ impl App {
                     self.ui.cal.open_row = Some((0, n));
                 }
             }
-            // Stack: stack-stage:<calibrate|cosmetic|register|solve|integrate>;
-            // CRUX_GUI_SEL picks the frame; stack-master:<n>, stack-map:<low|high>.
             for x in o.split(',') {
-                if let Some(st) = x.strip_prefix("stack-stage:").and_then(crate::stack::Stage::parse) {
-                    self.ui.stack.stage = st;
-                }
-                if let Some(n) = x.strip_prefix("stack-master:").and_then(|n| n.parse::<usize>().ok()) {
-                    self.ui.stack.istack = n;
-                }
-                match x {
-                    "stack-map:low" => self.ui.stack.imap = 1,
-                    "stack-map:high" => self.ui.stack.imap = 2,
-                    // Image stages: img-preset:<name>, img-target:<n>, img-view:<f>, img-fold, img-model,
-                    // img-chan:<n>, img-expert, img-auto, img-write, img-run (the step list's button).
-                    "img-model" => self.ui.stack.img.gmodel = true,
-                    "img-expert" => self.ui.stack.img.depth = crate::image::Depth::Expert,
-                    "img-auto" => self.ui.stack.img.depth = crate::image::Depth::Auto,
-                    "img-write" => self.ui.stack.img.pending_write = true,
-                    "img-run" => self.ui.stack.img.pending_run = true,
-                    "img-whole" => self.ui.stack.img.sview = 0,
-                    "img-starless" => self.ui.stack.img.sview = 2,
-                    // Sharpen and denoise stage: turn steps on, show the corner.
-                    "enh-denoise" => self.ui.stack.img.pending_enhance.push("denoise"),
-                    "enh-correct" => self.ui.stack.img.pending_enhance.push("correct"),
-                    "enh-tighten" => self.ui.stack.img.pending_enhance.push("tighten"),
-                    "enh-corner" => self.ui.stack.img.ewhere = 1,
-                    // Crop and save stage: trim the empty edges.
-                    "img-autocrop" => self.ui.stack.img.pending_autocrop = true,
-                    // Turn the picture a quarter turn clockwise.
-                    "img-turn" => self.ui.stack.img.pending_turn = true,
-                    // Milestone 14: mos-run assembles the mosaic; auto-estimate
-                    // and auto-run start the Autopilot on Home; watch starts the watcher.
-                    "mos-run" => self.ui.stack.mos.pending_run = true,
-                    "auto-estimate" => self.ui.bg.auto.pending = Some(false),
-                    "auto-run" => self.ui.bg.auto.pending = Some(true),
-                    // Refresh calibration library (Home), then reopen.
-                    "lib-refresh" => {
-                        let cfg = s.cfg.clone();
-                        crate::auto::start_refresh(&mut self.ui, &cfg, ctx);
-                    }
-                    "watch" => {
-                        let (root, cfg) = (s.root.clone(), s.cfg.clone());
-                        crate::auto::start_watch(&mut self.ui, &root, &cfg, ctx);
-                    }
-                    _ => {}
-                }
-                if let Some(n) = x.strip_prefix("img-preset:") {
-                    self.ui.stack.img.pending_preset = Some(n.to_string());
-                }
-                if let Some(f) = x.strip_prefix("img-view:").and_then(|f| f.parse::<f32>().ok()) {
-                    self.ui.stack.img.set_view_frac(f);
-                }
-                if x == "img-fold" {
-                    self.ui.stack.img.fold_presets();
-                }
-                if let Some(n) = x.strip_prefix("img-chan:").and_then(|n| n.parse::<usize>().ok()) {
-                    self.ui.stack.img.gchan = n;
-                }
-                if let Some(n) = x.strip_prefix("img-target:").and_then(|n| n.parse::<usize>().ok()) {
-                    self.ui.stack.img.sel = n;
-                }
+                self.stack_opt(x, ctx);
             }
+            let s = self.session.as_ref().unwrap();
             if let (View::Image, Some(f)) = (self.ui.view, self.shot.as_ref().and_then(|x| x.sel.clone()).as_deref()) {
                 self.ui.stack.sel = s.lights.iter().find(|l| l.name.contains(f)).map(|l| l.path.clone());
                 self.ui.stack.pinned_sel = true;
@@ -918,7 +932,13 @@ impl App {
             });
         }
         if sh.frames_ready > 20 && sh.keys.is_empty() && sh.pending.is_empty() && !sh.sent {
-            shoot(sh, ctx);
+            match &mut self.rec {
+                Some(r) => {
+                    sh.sent = true;
+                    r.start(ctx);
+                }
+                None => shoot(sh, ctx),
+            }
         }
     }
 
@@ -1008,11 +1028,22 @@ impl eframe::App for App {
         self.ui.pal.bg.to_normalized_gamma_f32()
     }
 
+    /// Recording: the virtual clock and the script's pointer and keys.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(r) = &mut self.rec {
+            let ready = self.ui.loading.is_none() && self.ui.open_request.is_none() && (self.ui.view != View::Image || self.ui.stack.ready_for_shot());
+            r.hook(raw, ready);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         crate::fresh::tick(&mut self.ui, &ctx);
         self.shot_step(&ctx);
+        if let Some(o) = self.rec.as_mut().and_then(|r| r.opt.take()) {
+            self.stack_opt(&o, &ctx);
+        }
         self.keys(&ctx);
         // Folders dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1060,6 +1091,9 @@ impl eframe::App for App {
         }
         if self.drawer {
             self.activity(&ctx);
+        }
+        if self.rec.as_mut().is_some_and(|r| r.capture(&ctx)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }

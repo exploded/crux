@@ -18,6 +18,7 @@ mod inbox;
 mod libview;
 mod mosaic;
 mod organise;
+mod record;
 mod session;
 mod settings;
 mod stack;

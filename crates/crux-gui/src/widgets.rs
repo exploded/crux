@@ -57,6 +57,7 @@ pub fn button_enabled(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, key: Option<
     let size = Vec2::new(galley.size().x + 24.0 + kw, 30.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
+    crate::record::note(ui, text, rect);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
         let st = if hovered && kind != Kind::Primary { p.faint } else { stroke };
@@ -86,6 +87,7 @@ pub fn button_enabled(ui: &mut Ui, p: &Pal, text: &str, kind: Kind, key: Option<
 /// Text that works as a link: underlined, pointing hand, brighter on hover.
 pub fn link(ui: &mut Ui, p: &Pal, text: &str, colour: Color32) -> Response {
     let resp = ui.add(egui::Label::new(RichText::new(text).color(colour).underline()).sense(Sense::click()));
+    crate::record::note(ui, text, resp.rect);
     if resp.hovered() {
         ui.painter().line_segment([resp.rect.left_bottom(), resp.rect.right_bottom()], Stroke::new(1.0, mix(p.fg, 0.4, colour)));
     }
@@ -160,6 +162,7 @@ pub fn chip(ui: &mut Ui, p: &Pal, text: &str, count: Option<usize>, on: bool) ->
     let cg = count.map(|c| ui.painter().layout_no_wrap(c.to_string(), body(11.0), if on { p.bg } else { p.muted }));
     let w = g.size().x + 20.0 + cg.as_ref().map(|c| c.size().x + 6.0).unwrap_or(0.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    crate::record::note(ui, text, rect);
     let hovered = resp.hovered();
     let pa = ui.painter();
     pa.rect(rect, CornerRadius::same(13), fill, Stroke::new(1.0, if hovered && !on { p.faint } else { stroke }), StrokeKind::Inside);
