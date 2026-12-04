@@ -1958,6 +1958,9 @@ fn image(cli: &Cli, dir: &Path, workspace: Option<&Path>, object: Option<&str>, 
             r.name = if r.mix.preset.is_empty() { "Custom".into() } else { r.mix.preset.clone() };
         }
         println!("{}: {} ({:?}), recipe {:?}", t.object, t.masters.iter().map(|m| format!("{} {}×{:.0} min", m.channel, m.frames, m.exposure / 60.0)).collect::<Vec<_>>().join(", "), palette::kind_of(&names), r.name);
+        if let Some(line) = render::exposure_summary(&out, &t.object) {
+            println!("  exposure: {line}");
+        }
         enhance.apply(&mut r.enhance);
         let enhanced;
         let t = if r.enhance.active() {

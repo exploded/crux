@@ -1298,6 +1298,29 @@ fn save_card(ui: &mut Ui, a: &mut UiState, p: &Pal, tx: &Sender<Msg>) {
         }
         None => {}
     }
+    if let Some(line) = img.target().and_then(|t| exposure_line(&out, &t.object)) {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Exposure").font(semibold(13.0)));
+            ui.label(RichText::new(&line).font(mono(12.0)));
+            if ui.small_button("Copy").on_hover_text("Copy this line, for a post or the image's description").clicked() {
+                ui.ctx().copy_text(line.clone());
+            }
+        });
+    }
+}
+
+/// `render::exposure_summary`, read again only when the integration report changes.
+fn exposure_line(out: &std::path::Path, object: &str) -> Option<String> {
+    type Key = (std::path::PathBuf, String, Option<std::time::SystemTime>);
+    thread_local!(static CACHE: std::cell::RefCell<Option<(Key, Option<String>)>> = const { std::cell::RefCell::new(None) });
+    let key: Key = (out.to_path_buf(), object.to_string(), std::fs::metadata(out.join("crux-integration.json")).and_then(|m| m.modified()).ok());
+    CACHE.with_borrow_mut(|c| {
+        if c.as_ref().is_none_or(|(k, _)| *k != key) {
+            *c = Some((key.clone(), render::exposure_summary(out, object)));
+        }
+        c.as_ref().and_then(|(_, s)| s.clone())
+    })
 }
 
 fn split(ui: &mut Ui, a: &mut UiState, p: &Pal) {

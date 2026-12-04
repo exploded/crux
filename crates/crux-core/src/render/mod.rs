@@ -121,6 +121,78 @@ pub fn targets(out: &Path) -> Vec<Target> {
         .collect()
 }
 
+/// The subs behind a target, as astrophotographers write it:
+/// "S:H:O 15:25:16 @ 5 min · 56 subs · 4:40 total". Mosaics count every
+/// panel. Each sub counts once: a one-shot-colour light feeds R, G and B
+/// (and a dual-band O twice), so channels made from the same subs share one
+/// entry ("RGB:HO 63:18 @ 2:5 min"). `None` without integration reports.
+pub fn exposure_summary(out: &Path, target: &str) -> Option<String> {
+    let reps = crate::process::job::load_integrations(out);
+    let mut rows = Vec::new();
+    for r in reps.values().filter(|r| r.object == target || crate::index::target_of(&r.object) == target) {
+        for f in &r.frames {
+            rows.push((palette::canonical(&r.filter), f.name.clone(), f.night, f.exptime));
+        }
+    }
+    summarise_subs(rows)
+}
+
+/// `exposure_summary` from (channel, light name, night, exposure s) rows.
+fn summarise_subs(rows: Vec<(String, String, Option<chrono::NaiveDate>, f64)>) -> Option<String> {
+    // Channel → its subs (light name without the dual-band "(G)" suffix, and night).
+    let mut subs: std::collections::BTreeMap<String, std::collections::BTreeMap<(String, Option<chrono::NaiveDate>), f64>> = Default::default();
+    for (channel, name, night, exptime) in rows {
+        let name = match name.rfind(" (") {
+            Some(i) if name.ends_with(')') => name[..i].to_string(),
+            _ => name,
+        };
+        subs.entry(channel).or_default().insert((name, night), exptime);
+    }
+    if subs.is_empty() {
+        return None;
+    }
+    let order = |c: &str| ["S", "H", "O", "L", "R", "G", "B"].iter().position(|o| *o == c).unwrap_or(99);
+    let mut chans: Vec<_> = subs.into_iter().collect();
+    chans.sort_by(|a, b| order(&a.0).cmp(&order(&b.0)).then(a.0.cmp(&b.0)));
+    // Channels from exactly the same subs share one entry.
+    let mut groups: Vec<(String, std::collections::BTreeMap<(String, Option<chrono::NaiveDate>), f64>)> = Vec::new();
+    for (c, s) in chans {
+        match groups.iter_mut().find(|g| g.1.keys().eq(s.keys())) {
+            Some(g) => g.0.push_str(&c),
+            None => groups.push((c, s)),
+        }
+    }
+    let mut all: std::collections::BTreeMap<_, f64> = Default::default();
+    for (_, s) in &groups {
+        all.extend(s.iter().map(|(k, v)| (k.clone(), *v)));
+    }
+    // A group's sub length: its one exposure, or None when they differ by > 1%.
+    let length = |s: &std::collections::BTreeMap<_, f64>| {
+        let (lo, hi) = s.values().fold((f64::MAX, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        (hi - lo <= 0.01 * hi).then_some(((lo + hi) / 2.0).round())
+    };
+    let lengths: Vec<Option<f64>> = groups.iter().map(|g| length(&g.1)).collect();
+    let mut text = format!(
+        "{} {}",
+        groups.iter().map(|g| g.0.as_str()).collect::<Vec<_>>().join(":"),
+        groups.iter().map(|g| g.1.len().to_string()).collect::<Vec<_>>().join(":")
+    );
+    if lengths.iter().all(|l| l.is_some_and(|v| v > 0.0)) {
+        let mut ls: Vec<f64> = lengths.iter().flatten().copied().collect();
+        if ls.iter().all(|&v| v == ls[0]) {
+            ls.truncate(1);
+        }
+        let mins = ls.iter().all(|&v| v >= 60.0 && v % 60.0 == 0.0);
+        let unit = if mins { "min" } else { "s" };
+        text += &format!(" @ {} {unit}", ls.iter().map(|&v| format!("{}", if mins { v / 60.0 } else { v })).collect::<Vec<_>>().join(":"));
+    } else {
+        text += " @ mixed lengths";
+    }
+    let minutes = (all.values().sum::<f64>() / 60.0).round() as u64;
+    text += &format!(" · {} subs · {}:{:02} total", all.len(), minutes / 60, minutes % 60);
+    Some(text)
+}
+
 /// Masters stacked by another program (PixInsight WBPP's `masterLight_*`),
 /// read in place: `dir` itself or its `master` subfolder. One target named
 /// `object`; the channel from FILTER (else the file name's `FILTER-X`), the
@@ -1682,6 +1754,33 @@ pub fn write_png16(path: &Path, rgb: &Rgb, grey: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_summary_counts_each_sub_once() {
+        let row = |c: &str, n: &str, t: f64| (c.to_string(), n.to_string(), None, t);
+        // Mono SHO, one sub length.
+        let mut rows: Vec<_> = (0..6).map(|i| row("H", &format!("h{i}.fits"), 300.0)).collect();
+        rows.extend((0..7).map(|i| row("O", &format!("o{i}.fits"), 300.0)));
+        rows.extend((0..5).map(|i| row("S", &format!("s{i}.fits"), 300.0)));
+        assert_eq!(summarise_subs(rows).unwrap(), "S:H:O 5:6:7 @ 5 min · 18 subs · 1:30 total");
+        // One-shot colour: R, G, B from the same subs; dual-band O from G and B.
+        let mut rows = Vec::new();
+        for i in 0..63 {
+            for c in ["R", "G", "B"] {
+                rows.push(row(c, &format!("u{i}.fit"), 120.0));
+            }
+        }
+        for i in 0..18 {
+            rows.push(row("H", &format!("d{i}.fit"), 300.0));
+            rows.push(row("O", &format!("d{i}.fit (G)"), 300.0));
+            rows.push(row("O", &format!("d{i}.fit (B)"), 300.0));
+        }
+        assert_eq!(summarise_subs(rows).unwrap(), "HO:RGB 18:63 @ 5:2 min · 81 subs · 3:36 total");
+        // Lengths that differ within a channel.
+        let rows = vec![row("L", "a", 60.0), row("L", "b", 120.0)];
+        assert_eq!(summarise_subs(rows).unwrap(), "L 2 @ mixed lengths · 2 subs · 0:03 total");
+        assert_eq!(summarise_subs(Vec::new()), None);
+    }
 
     #[test]
     fn empty_edges_reach_in_from_the_border_only() {
