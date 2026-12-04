@@ -1009,7 +1009,9 @@ impl Neutral {
     #[inline]
     fn apply(&self, x: usize, y: usize, rgb: [f32; 3]) -> [f32; 3] {
         let l = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
-        let (a, b) = (2.0 * self.level, (4.0 * self.level).clamp(2.0 * self.level + 0.05, 0.6));
+        // The fade ends at 4× the sky level, at most 0.6, but always above where
+        // it starts (a bright sky, background ≥ 0.275, put 0.6 below the start).
+        let (a, b) = (2.0 * self.level, (4.0 * self.level).min(0.6).max(2.0 * self.level + 0.05));
         let t = ((l - a) / (b - a)).clamp(0.0, 1.0);
         let k = self.amount * (1.0 - t * t * (3.0 - 2.0 * t)) * (l / self.level.max(1.0e-4)).min(1.0);
         if k <= 0.0 {
@@ -1780,6 +1782,19 @@ mod tests {
         let rows = vec![row("L", "a", 60.0), row("L", "b", 120.0)];
         assert_eq!(summarise_subs(rows).unwrap(), "L 2 @ mixed lengths · 2 subs · 0:03 total");
         assert_eq!(summarise_subs(Vec::new()), None);
+    }
+
+    #[test]
+    fn neutral_background_handles_a_bright_sky() {
+        // Background up to 0.45 is allowed; from 0.275 the fade's end used
+        // to fall below its start and the clamp panicked.
+        for level in [0.05f32, 0.15, 0.3, 0.45] {
+            let n = Neutral { cast: [vec![0.01; 4], vec![0.0; 4], vec![0.0; 4]], mw: 2, mh: 2, sx: 1.0, sy: 1.0, ox: 0.0, oy: 0.0, f: 1.0, level, amount: 1.0 };
+            for l in [0.0f32, level, 0.5, 1.0] {
+                let out = n.apply(0, 0, [l, l, l]);
+                assert!(out.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            }
+        }
     }
 
     #[test]
