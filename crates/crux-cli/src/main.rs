@@ -259,6 +259,30 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Plate-solve one finished picture (JPEG, XISF or FITS) and print its
+    /// FITS WCS cards, ready to paste into a web gallery or another program.
+    /// A stretched picture has no header, so give a rough position: --ra and
+    /// --dec, or --like with a master of the same target.
+    SolveImage {
+        file: PathBuf,
+        /// Rough RA: degrees ("83.8"), or hours as "05:35:17" or "05 35 17".
+        #[arg(long, allow_hyphen_values = true)]
+        ra: Option<String>,
+        /// Rough Dec: degrees ("-5.4" or "-05:23:28").
+        #[arg(long, allow_hyphen_values = true)]
+        dec: Option<String>,
+        /// This file's pixel scale, arcseconds per pixel (searched ±15 %).
+        /// Without it every scale from 0.5 to 8 is tried, which is slow.
+        #[arg(long)]
+        scale: Option<f64>,
+        /// Take the position (and, for a full-size picture, the scale) from
+        /// this master's header.
+        #[arg(long)]
+        like: Option<PathBuf>,
+        /// How far the centre may be from the given position, degrees.
+        #[arg(long, default_value_t = 1.0)]
+        radius: f64,
+    },
     /// Finished images from each target's integrated masters: gradient
     /// removal, colour mix, stretch and finishing (milestone 13).
     Image {
@@ -890,6 +914,7 @@ fn run() -> Result<()> {
         Cmd::RcAstro { image, out, bxt, sharpen_stars, adjust_halos, sharpen_nonstellar, psf, nxt, denoise, sxt, stars, device } => rc_astro(image.as_deref(), out.as_deref(), bxt.as_deref(), *sharpen_stars, *adjust_halos, *sharpen_nonstellar, *psf, *nxt, *denoise, *sxt, *stars, device.as_deref())?,
         Cmd::Collect { dir, out, workspace, max_mb, no_quarters, keep_stacks, overwrite, registered, yes } => collect(&cli, dir, out.as_deref(), workspace.as_deref(), *max_mb, *no_quarters, *keep_stacks, *overwrite, *registered, *yes)?,
         Cmd::Solve { dir, only, force } => solve(&cli, dir, only.as_deref(), *force)?,
+        Cmd::SolveImage { file, ra, dec, scale, like, radius } => solve_image(file, ra.as_deref(), dec.as_deref(), *scale, like.as_deref(), *radius)?,
         Cmd::Dev { cmd } => dev::run(cmd, &|d| triage(&cli, d, true).map(|x| x.1))?,
         Cmd::Preview { file, out, size } => preview(&cli, file, out, *size)?,
         Cmd::Cache { what } => cache_cmd(&cli, what.as_ref().unwrap_or(&CacheCmd::List))?,
@@ -1522,6 +1547,50 @@ fn hms(deg: f64) -> String {
 fn dms(deg: f64) -> String {
     let t = (deg.abs() * 3600.0).round() as u64;
     format!("{}{:02}°{:02}′{:02}″", if deg < 0.0 { "−" } else { "+" }, t / 3600, t / 60 % 60, t % 60)
+}
+
+/// RA as degrees, or hours when written sexagesimally ("05:35:17", "05 35 17").
+fn parse_ra(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.contains([':', ' ']) {
+        crux_core::solve::parse_sexagesimal(t).map(|h| h * 15.0)
+    } else {
+        t.parse().ok()
+    }
+}
+
+fn solve_image(file: &Path, ra: Option<&str>, dec: Option<&str>, scale: Option<f64>, like: Option<&Path>, radius: f64) -> Result<()> {
+    use crux_core::picture_solve::{self, Scales};
+    use crux_core::solve::Hint;
+    let cat = crux_core::catalog::Catalog::find().ok_or_else(|| anyhow::anyhow!("no star database found: install ASTAP with its D50 database, or set [tools] catalog in crux.toml (or CRUX_CATALOG) to the folder holding d50_*.1476"))?;
+    let mut hint = match like {
+        Some(m) => picture_solve::hint_from_file(m).ok_or_else(|| anyhow::anyhow!("{}: no position and pixel scale in its header", m.display()))?,
+        None => Hint { ra: 0.0, dec: 0.0, scale: 0.0, radius, target: None },
+    };
+    match (ra, dec) {
+        (Some(r), Some(d)) => {
+            hint.ra = parse_ra(r).ok_or_else(|| anyhow::anyhow!("can't read RA {r:?}"))?;
+            hint.dec = crux_core::solve::parse_sexagesimal(d).ok_or_else(|| anyhow::anyhow!("can't read Dec {d:?}"))?;
+        }
+        (None, None) if like.is_some() => {}
+        _ => anyhow::bail!("give a rough position: --ra and --dec, or --like <master>"),
+    }
+    hint.radius = radius;
+    let scales = match scale {
+        Some(s) => {
+            hint.scale = s;
+            Scales::Near
+        }
+        None if like.is_some() => Scales::Near,
+        None => Scales::Range(0.5, 8.0),
+    };
+    let img = picture_solve::read_picture(file)?;
+    let t0 = std::time::Instant::now();
+    let sol = picture_solve::solve_picture(&cat, &img, &hint, scales)?.ok_or_else(|| anyhow::anyhow!("{}: no confident plate solve (at least {} stars matched); check the position and scale", file.display(), picture_solve::MIN_MATCHED))?;
+    eprintln!("{}  ({:.1} s)", picture_solve::describe(&sol), t0.elapsed().as_secs_f64());
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    print!("{}", picture_solve::wcs_block(&sol, img.width, img.height, &name));
+    Ok(())
 }
 
 fn solve(cli: &Cli, dir: &Path, only: Option<&str>, force: bool) -> Result<()> {

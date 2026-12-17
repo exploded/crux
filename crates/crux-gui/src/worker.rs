@@ -77,6 +77,9 @@ pub enum Msg {
     /// target and gradient settings), and a full-size image written.
     ImagePrepared(String, Result<std::sync::Arc<crux_core::render::Prepared>, String>),
     ImageWritten(Result<crux_core::render::Written, String>),
+    /// The written image plate-solved (its XISF and modification time, then
+    /// a line for people and the FITS WCS cards).
+    ImagePictureSolved(PathBuf, Option<std::time::SystemTime>, Result<(String, String), String>),
     /// Image stage: what the background preparation is doing.
     ImageProgress(String),
     /// Sharpen and denoise stage: before and after crops and the settings

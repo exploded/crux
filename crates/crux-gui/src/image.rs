@@ -77,6 +77,10 @@ pub struct ImageUi {
     /// The recipe `written` was made with (`recipe_sig`), so the step
     /// list can tell whether the settings changed since.
     written_with: Option<String>,
+    /// The written image's plate solve: its XISF and modification time (so a
+    /// new render asks again), and a line for people plus the WCS cards.
+    picture_solve: Option<(PathBuf, Option<std::time::SystemTime>, Result<(String, String), String>)>,
+    picture_solving: bool,
     save_name: String,
     saved: Option<Vec<(String, PathBuf)>>,
     pub split: f32,
@@ -206,6 +210,8 @@ impl Default for ImageUi {
             writing: false,
             written: None,
             written_with: None,
+            picture_solve: None,
+            picture_solving: false,
             save_name: String::new(),
             saved: None,
             split: 0.5,
@@ -290,6 +296,10 @@ impl ImageUi {
             Msg::ImageWritten(r) => {
                 self.writing = false;
                 self.written = Some(r);
+            }
+            Msg::ImagePictureSolved(xisf, stamp, r) => {
+                self.picture_solving = false;
+                self.picture_solve = Some((xisf, stamp, r));
             }
             other => return Some(other),
         }
@@ -1347,6 +1357,67 @@ fn save_card(ui: &mut Ui, a: &mut UiState, p: &Pal, tx: &Sender<Msg>) {
             }
         });
     }
+    picture_solve_row(ui, img, p, tx);
+}
+
+fn modified_at(p: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// "Plate solve": solve the written image and copy its FITS WCS cards, for a
+/// web gallery's admin page or any program that reads `.wcs` text.
+fn picture_solve_row(ui: &mut Ui, img: &mut ImageUi, p: &Pal, tx: &Sender<Msg>) {
+    let Some(Ok(wr)) = &img.written else { return };
+    let (xisf, jpg) = (wr.xisf.clone(), wr.jpg.clone());
+    let stamp = modified_at(&xisf);
+    let current = img.picture_solve.as_ref().filter(|(x, s, _)| *x == xisf && *s == stamp).map(|(_, _, r)| r.clone());
+    let mut start = false;
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Plate solve").font(semibold(13.0)));
+        if img.picture_solving {
+            ui.spinner();
+            ui.label(RichText::new("Solving…").font(body(12.5)).color(p.muted));
+            return;
+        }
+        match current {
+            Some(Ok((line, block))) => {
+                ui.label(RichText::new(&line).font(mono(12.0)));
+                if ui.small_button("Copy").on_hover_text("Copy the solution as FITS WCS cards, to paste into a gallery's admin page or save as a .wcs file").clicked() {
+                    ui.ctx().copy_text(block);
+                }
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(format!("Couldn't solve: {e}")).color(p.rej));
+                start = ui.small_button("Try again").clicked();
+            }
+            None => {
+                start = ui.small_button("Solve").on_hover_text("Plate-solve the full-size image (the masters give its rough position), then copy the result").clicked();
+            }
+        }
+    });
+    if !start {
+        return;
+    }
+    let Some(t) = img.target().cloned() else { return };
+    img.picture_solving = true;
+    let (tx, ctx) = (tx.clone(), ui.ctx().clone());
+    std::thread::Builder::new()
+        .name("crux-picture-solve".into())
+        .spawn(move || {
+            let res = (|| -> anyhow::Result<(String, String)> {
+                use crux_core::picture_solve as ps;
+                let cat = crux_core::catalog::Catalog::find().ok_or_else(|| anyhow::anyhow!("no star database: install ASTAP with its D50 database, or choose its folder in Settings (Add-ons)"))?;
+                let masters: Vec<&std::path::Path> = t.masters.iter().map(|m| m.path.as_path()).collect();
+                let (sol, w, h) = ps::solve_render(&xisf, &masters, &cat)?;
+                let name = jpg.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                Ok((ps::describe(&sol), ps::wcs_block(&sol, w, h, &name)))
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::ImagePictureSolved(xisf, stamp, res));
+            ctx.request_repaint();
+        })
+        .expect("spawn picture solve");
 }
 
 /// `render::exposure_summary`, read again only when the integration report changes.

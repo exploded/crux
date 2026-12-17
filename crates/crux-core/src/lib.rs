@@ -35,6 +35,7 @@ pub mod meta;
 pub mod moves;
 pub mod paths;
 pub mod pipeline;
+pub mod picture_solve;
 pub mod plan;
 pub mod process;
 pub mod query;
