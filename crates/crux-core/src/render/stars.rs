@@ -37,8 +37,9 @@
 //! colour per star as above (doubtful stars take the palette's colour), and
 //! stretched by its own curve (`Curve`: a star on dark sky as the mixer's
 //! stretch would show it, with `size` setting how hard), then screened onto
-//! the finished starless image: `1 − (1 − starless)(1 − stars)`. Stars over
-//! bright nebula keep their brightness instead of being compressed with it.
+//! the finished starless image: `1 − (1 − starless)(1 − stars)`. Over nebula
+//! the curve starts from the nebula's own level, so a star's halo there
+//! isn't lifted as if it lay on dark sky.
 
 use crate::image::Image;
 use rayon::prelude::*;
@@ -814,12 +815,25 @@ impl Curve {
         Curve { x0, m: super::palette::mtf(b, x0), b, brightness: brightness.max(0.0) as f32 }
     }
 
+    /// Star light as the stretch shows it on top of what it lies on:
+    /// `level` is the starless light there above the dark level. The first
+    /// `x0` of it counts as sky, so on dark sky this is the plain curve.
+    /// Over nebula the same light adds less, as it does in one stretch:
+    /// stretched as if on dark sky, a halo 15% above the nebula under it
+    /// came out as a white disc round the star (NGC 6188).
     #[inline]
-    pub fn apply(&self, light: f32) -> f32 {
+    pub fn apply(&self, light: f32, level: f32) -> f32 {
         if light <= 0.0 {
             return 0.0;
         }
-        let y = (super::palette::mtf(self.m, (self.x0 + light as f64).min(1.0)) - self.b) / (1.0 - self.b);
+        let over = (level as f64 - self.x0).max(0.0);
+        let (at, b) = if over > 0.0 {
+            let at = (self.x0 + over).min(0.99);
+            (at, super::palette::mtf(self.m, at))
+        } else {
+            (self.x0, self.b)
+        };
+        let y = (super::palette::mtf(self.m, (at + light as f64).min(1.0)) - b) / (1.0 - b).max(1.0e-6);
         (y.max(0.0) as f32 * self.brightness).min(1.0)
     }
 }
@@ -829,14 +843,16 @@ const HUE_KEEP: f32 = 0.25;
 
 /// One pixel of the separate stretch. `base`: the finished starless pixel;
 /// `light`: the star layer's linear light per channel (above its floor);
+/// `under`: the starless light there, above each channel's dark level;
 /// `star`: the painted star's light, with `conf` its confidence (0 where no
 /// measured star covers the pixel); `hue`: the palette's colour of the
 /// original pixel, for light no measured star explains (doubtful stars,
 /// nebula knots the starless lost).
 #[inline]
-pub fn screen(base: [f32; 3], light: &dyn Fn(usize) -> f32, star: &dyn Fn(usize) -> f32, conf: f32, hue: [f32; 3], c: &Colour, curve: &Curve) -> [f32; 3] {
+pub fn screen(base: [f32; 3], light: &dyn Fn(usize) -> f32, under: &dyn Fn(usize) -> f32, star: &dyn Fn(usize) -> f32, conf: f32, hue: [f32; 3], c: &Colour, curve: &Curve) -> [f32; 3] {
     let v = rgb_of(light, c);
-    let y = curve.apply((v[0] + v[1] + v[2]) / 3.0);
+    let u = rgb_of(under, c);
+    let y = curve.apply((v[0] + v[1] + v[2]) / 3.0, (u[0] + u[1] + u[2]) / 3.0);
     if y <= 0.0 {
         return base;
     }
@@ -956,23 +972,30 @@ mod tests {
         let curve = Curve::new(1.0e-3, 2.8, 0.15, 1.0, 1.0);
         // No star light: the starless pixel unchanged.
         let base = [0.3, 0.2, 0.25];
-        assert_eq!(screen(base, &|_| 0.0, &|_| 0.0, 0.0, [0.5; 3], &c, &curve), base);
+        assert_eq!(screen(base, &|_| 0.0, &|_| 0.0, &|_| 0.0, 0.0, [0.5; 3], &c, &curve), base);
         // The curve rises with light, from 0, and never passes 1.
-        assert_eq!(curve.apply(0.0), 0.0);
-        let (a, b, d) = (curve.apply(1.0e-3), curve.apply(1.0e-2), curve.apply(0.5));
+        assert_eq!(curve.apply(0.0, 0.0), 0.0);
+        let (a, b, d) = (curve.apply(1.0e-3, 0.0), curve.apply(1.0e-2, 0.0), curve.apply(0.5, 0.0));
         assert!(0.0 < a && a < b && b < d && d <= 1.0, "{a} {b} {d}");
         // A smaller size gives fainter stars.
-        assert!(Curve::new(1.0e-3, 2.8, 0.15, 0.5, 1.0).apply(1.0e-2) < b);
+        assert!(Curve::new(1.0e-3, 2.8, 0.15, 0.5, 1.0).apply(1.0e-2, 0.0) < b);
         // A median star (OIII half its Ha) comes out white and screened.
         let lin = |i: usize| if i == 0 { 0.01 } else { 0.005 };
-        let out = screen(base, &lin, &lin, 1.0, [1.0, 0.0, 0.0], &c, &curve);
-        let y = curve.apply(0.01);
+        let out = screen(base, &lin, &|_| 0.0, &lin, 1.0, [1.0, 0.0, 0.0], &c, &curve);
+        let y = curve.apply(0.01, 0.0);
         for k in 0..3 {
             let want = 1.0 - (1.0 - base[k]) * (1.0 - y);
             assert!((out[k] - want).abs() < 1e-5, "{k}: {} vs {want}", out[k]);
         }
         // Light no measured star explains takes the palette's hue.
-        let red = screen([0.0; 3], &lin, &|_| 0.0, 0.0, [0.6, 0.2, 0.1], &c, &curve);
+        let red = screen([0.0; 3], &lin, &|_| 0.0, &|_| 0.0, 0.0, [0.6, 0.2, 0.1], &c, &curve);
         assert!(red[0] > red[1] && red[1] > red[2], "{red:?}");
+        // Sky no brighter than its own noise changes nothing; over nebula
+        // the same light adds less, more so the brighter the nebula, but a
+        // bright star's core still comes out white.
+        assert_eq!(curve.apply(0.01, 2.0e-3), y);
+        let (dim, bright) = (curve.apply(0.01, 0.02), curve.apply(0.01, 0.1));
+        assert!(0.0 < bright && bright < dim && dim < y, "{bright} {dim} {y}");
+        assert!((curve.apply(1.0, 0.1) - 1.0).abs() < 1e-5);
     }
 }

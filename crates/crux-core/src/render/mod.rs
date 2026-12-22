@@ -1253,8 +1253,9 @@ fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize,
                             (v - b - sp.floor[k] - STAR_FLOOR_SHARE * (b - sp.dark[k]).max(0.0)).max(0.0)
                         }
                     };
+                    let under = |k: usize| (bc[k][i] - sp.dark[k]).max(0.0);
                     let star = |k: usize| pt.flux[k][s + i];
-                    let o = stars::screen([rr[i], gg[i], bb[i]], &light, &star, pt.confidence[s + i], [fr[i], fg[i], fb[i]], c, &sp.curve);
+                    let o = stars::screen([rr[i], gg[i], bb[i]], &light, &under, &star, pt.confidence[s + i], [fr[i], fg[i], fb[i]], c, &sp.curve);
                     rr[i] = o[0];
                     gg[i] = o[1];
                     bb[i] = o[2];
