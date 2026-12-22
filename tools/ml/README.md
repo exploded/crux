@@ -89,9 +89,14 @@ none), plus real stack noise from the bundles (half-stack differences). A
 undoing extra symmetric blur. Truths are shrunk up to 2.6× so small stars
 are covered, and a flux term keeps every star's light.
 
+`fwhm.json`, beside the `masters` folder, gives each master's FWHM in pixels
+by file stem, as `crux info <master>` prints it. crux feeds the network its
+own measurement, so training must use the same one; the trainers stop if a
+master is missing from the table.
+
 ```powershell
-..\..\.local\ml\venv\Scripts\python deconv.py --masters <workspace>\train\masters --bundles <workspace>\train --denoiser ..\..\.local\ml\runs\r2-holdout-stl-qhy9\model.pt --out ..\..\.local\ml\runs\d2 --max-scale 2.6 --p-scale 0.7 --flux-weight 0.2
-bash eval_sharpen.sh ..\..\.local\ml\runs\d2 <crux.exe> <scratch>
+..\..\.local\ml\venv\Scripts\python deconv.py --masters <workspace>\train\masters --bundles <workspace>\train --denoiser ..\..\.local\ml\runs\r9\model.pt --out ..\..\.local\ml\runs\d5 --max-scale 2.6 --p-scale 0.7 --flux-weight 0.2 --camera-share 0.9
+bash eval_sharpen.sh ..\..\.local\ml\runs\d5 <crux.exe> <scratch> <workspace>\train
 ```
 
 `eval_sharpen.sh` prints crux's 3 × 3 FWHM/eccentricity and the flux kept
@@ -99,27 +104,46 @@ on M 17 H and the held-out NGC 6188 (STL-11000M) and NGC 3324 (QHY9).
 
 ## Star remover (`starless.py`)
 
-Backgrounds are crux's classic starless (`crux dev starless`) of the same
-masters, denoised. Real star cutouts from the bundles' PSF samples are
-painted on at random places and brightnesses (with `--bright`, halos and
-diffraction spikes on bright stars), plus real noise; the target keeps the
-same noise, so the network removes stars only.
+The network learns from pairs: a starless background with stars painted on
+it, and the same background without them. Both carry the same noise, so it
+learns to remove stars and nothing else.
 
-`--real-bright <deconv.py's cache>` adds real bright stars to a share of
-patches (`--p-real`): cut from the denoised masters where they sit on flat
-sky, with their halos, spikes and saturated cores, light under
-`--real-floor` noise σ cut away. Synthetic halos (`--bright`) look like
-nebula and teach the network to touch it; real ones don't. The built-in
-`starless-2` is s1 fine-tuned this way:
+- **Backgrounds** are the masters after the star corrector, an earlier star
+  remover (`--teacher`) and the denoiser. The teacher isn't perfect, so
+  places where the original has a star don't count in the loss, and
+  `--min-used 0.75` keeps only masters with at least 75% of their area free
+  of stars.
+- **Stars** are real ones: cutouts from the bundles' PSF samples, denoised,
+  at one size per patch (`--one-size`). They add their own shot noise to the
+  input (`--shot`); without it the network leaves black specks where stars
+  were.
+- **Bright stars** (`--p-real` of the patches) are cut from the masters where
+  they sit on flat sky, with halo, spikes and saturated core. `--saturate`
+  of those patches make them up to 8× brighter and clip them, like a star
+  under a bright sky. Synthetic halos were tried and dropped: they look like
+  nebula, and the network learned to remove nebula.
+- **Small nebulae** (`--p-nebula` of the patches): ragged clouds, shells and
+  soft clusters are painted into input and target alike. Without them
+  everything small and bright in training is a star, and the network erases
+  small nebulae while every star score improves.
+- **`--p-enhanced`** of the patches go through the denoiser first, because
+  that is what crux feeds the network.
 
 ```powershell
-..\..\.local\ml\venv\Scripts\python starless.py --backgrounds <workspace>\train\starless --bundles <workspace>\train --denoiser ..\..\.local\ml\runs\r2-holdout-stl-qhy9\model.pt --out ..\..\.local\ml\runs\s4 --init ..\..\.local\ml\runs\s1\model.pt --iters 6000 --real-bright ..\..\.local\ml\runs\deconv_cache_r9-origin --p-real 0.4
-python starless_check.py original.fits classic.fits network.fits --png cmp.png
+..\..\.local\ml\venv\Scripts\python starless.py --masters <workspace>\train\masters --bundles <workspace>\train --denoiser ..\..\.local\ml\runs\r9\model.pt --corrector ..\..\.local\ml\runs\d5\model.pt --teacher ..\..\.local\ml\runs\s4\model.pt --init ..\..\.local\ml\runs\s4\model.pt --real-radius 96 --min-used 0.75 --p-enhanced 0.75 --shot 1.0 --p-real 0.5 --saturate 0.5 --iters 20000 --out ..\..\.local\ml\runs\s14
+..\..\.local\ml\venv\Scripts\python eval_starless.py --denoiser ..\..\.local\ml\runs\r9\model.pt --corrector ..\..\.local\ml\runs\d5\model.pt --runs ..\..\.local\ml\runs\s4 ..\..\.local\ml\runs\s14 --masters <held-out masters, FITS> --fwhm <fwhm.json> --nebulae <nebulae.json> --png <dir>
 ```
 
-Check a run with `eval_starless.sh <crux.exe> <scratch dir> <run dir>...`
-(stars crux still finds, change away from stars) and `bright_residual.py
-original.fits starless.fits...` (glow or hole left at the brightest stars).
+The built-in `starless-3` went through four such rounds, each starting from
+the one before while the options above were added.
+
+`eval_starless.py` runs each star remover the way crux does and prints the
+stars left, dark pixels and specks where stars were, the glow or hole at the
+brightest stars, and the change away from stars. Those figures can't tell a
+nebula knot from a star, so `--nebulae` lists known small nebulae (file stem
+→ `[[row, column], …]`) and prints how much of their light is kept. Look at
+the `--png` crops too. `bright_residual.py original.fits starless.fits...` checks
+files crux has written.
 
 ## Putting a model into crux
 

@@ -11,6 +11,12 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+/// Overlap between tiles, pixels. A bright star's halo and spikes reach far
+/// past the usual 32 px: a tile holding the halo but not the star took it
+/// for nebula.
+#[cfg_attr(not(feature = "ml"), allow(dead_code))]
+const OVERLAP: usize = 96;
+
 /// Can the network run here? `Ok` or why not.
 pub fn availability() -> std::result::Result<(), String> {
     #[cfg(feature = "ml")]
@@ -40,6 +46,7 @@ pub fn apply(t: &Target, out: &Path, progress: &(dyn Fn(usize, usize, f32) + Syn
         use super::net::{builtin, Kind, Network, Settings};
         use anyhow::Context;
         let (_, _, tag) = builtin(Kind::Starless).ok_or_else(|| anyhow::anyhow!("crux's star remover isn't in this build yet"))?;
+        let tag = format!("{tag}-o{OVERLAP}");
         let _one = super::enhance::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = t.image_dir(out).join("starless");
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -61,7 +68,7 @@ pub fn apply(t: &Target, out: &Path, progress: &(dyn Fn(usize, usize, f32) + Syn
                 let (noise, sky, fwhm) = super::net::measure(&img);
                 laps.lap(&format!("noise, sky and FWHM ({fwhm:.2} px)"));
                 let net = Network::shared(Kind::Starless)?;
-                let sl = net.run(&img, noise, sky, fwhm, &[], &Settings::default(), &|k, nn| progress(i, n, k as f32 / nn.max(1) as f32), cancel)?;
+                let sl = net.run(&img, noise, sky, fwhm, &[], &Settings { overlap: OVERLAP, ..Default::default() }, &|k, nn| progress(i, n, k as f32 / nn.max(1) as f32), cancel)?;
                 let tmp = super::enhance::tmp_path(&file);
                 crate::xisf::write_image(&tmp, &sl, &crate::header::Header::default(), None)?;
                 std::fs::rename(&tmp, &file)?;

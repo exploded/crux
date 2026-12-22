@@ -8,6 +8,8 @@ must be multiples of 16; crux pads tiles.
 
 from __future__ import annotations
 
+import copy
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -57,6 +59,23 @@ class UNet(nn.Module):
             h = up(h)
             h = dec(torch.cat([h, s], 1))
         return img + self.out(h)
+
+
+class Ema:
+    """A running average of a network's weights (`net`), which scores more
+    evenly from run to run than the last step's. The average's horizon
+    grows with the step count, up to `decay`."""
+
+    def __init__(self, net: nn.Module, decay: float = 0.999):
+        self.net = copy.deepcopy(net).eval().requires_grad_(False)
+        self.decay, self.n = decay, 0
+
+    @torch.no_grad()
+    def update(self, net: nn.Module):
+        self.n += 1
+        d = min(self.decay, (1 + self.n) / (10 + self.n))
+        for e, p in zip(self.net.parameters(), net.parameters()):
+            e.lerp_(p, 1 - d)
 
 
 def parameters(m: nn.Module) -> int:

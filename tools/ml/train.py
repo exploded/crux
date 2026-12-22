@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 import bundles as B
-from model import FWHM_SCALE, UNet, parameters
+from model import FWHM_SCALE, Ema, UNet, parameters
 
 
 def split_pairs(pairs: list[B.Pair], test_cameras: list[str], val: float, seed: int, test_bundles: list[str] = ()):
@@ -88,7 +88,7 @@ class Stream(torch.utils.data.IterableDataset):
     def __iter__(self):
         self._attach()
         info = torch.utils.data.get_worker_info()
-        rng = random.Random(self.seed + (info.id if info else 0) * 7919 + int(time.time()))
+        rng = random.Random(self.seed + (info.id if info else 0) * 7919)
         while True:
             p = rng.choices(self.pairs, self.weights)[0]
             x, y, fwhm = B.sample(p, rng.randrange(len(p.a)), self.aug, rng)
@@ -175,17 +175,16 @@ def main():
     print(f"U-Net, {parameters(net) / 1e6:.2f} M parameters")
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.iters, pct_start=0.05)
+    ema = Ema(net)
     args.out.mkdir(parents=True, exist_ok=True)
     log = open(args.out / "log.csv", "w", newline="")
     w = csv.writer(log)
     w.writerow(["iter", "loss", "val_all", "val_faint", "test_all", "test_faint", "seconds"])
 
     def evaluate():
-        net.eval()
-        fn = lambda p, a: denoise(net, a, p.sky, p.noise_a, p.fwhm, device)
+        fn = lambda p, a: denoise(ema.net, a, p.sky, p.noise_a, p.fwhm, device)
         v = score(valid, fn) if valid else {}
         t = score(test, fn) if test else {}
-        net.train()
         return v, t
 
     t0 = time.time()
@@ -197,6 +196,7 @@ def main():
         loss.backward()
         opt.step()
         sched.step()
+        ema.update(net)
         run = 0.98 * run + 0.02 * loss.item() if it else loss.item()
         it += 1
         if it % 1000 == 0 or it == args.iters:
@@ -206,7 +206,7 @@ def main():
                   f"  held-out gain {t.get('all', math.nan):.2f} (faint {t.get('faint', math.nan):.2f})  {el:.0f} s", flush=True)
             w.writerow([it, run, v.get("all"), v.get("faint"), t.get("all"), t.get("faint"), round(el)])
             log.flush()
-            torch.save({"model": net.state_dict(), "base": args.base, "depth": args.depth, "iter": it}, args.out / "model.pt")
+            torch.save({"model": ema.net.state_dict(), "base": args.base, "depth": args.depth, "iter": it}, args.out / "model.pt")
         if it >= args.iters:
             break
 
@@ -220,7 +220,7 @@ def main():
     for s in (0.7, 1.0):
         report[f"gaussian_{s}"] = {"val": score(valid, blurred(s)) if valid else {}, "held_out": score(test, blurred(s)) if test else {}}
     print(json.dumps(report, indent=1))
-    export(net.cpu().eval(), args.out, report)
+    export(ema.net.cpu().eval(), args.out, report)
     # The patch cache is only for the workers (several GB).
     del loader
     if cache is not None:

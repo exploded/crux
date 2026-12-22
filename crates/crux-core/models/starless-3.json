@@ -1,0 +1,14 @@
+{
+ "format": "crux-starless",
+ "version": 1,
+ "k": 3.0,
+ "fwhm_scale": 4.0,
+ "multiple": 32,
+ "inputs": [
+  "asinh((v - sky) / (k * noise))",
+  "fwhm / fwhm_scale"
+ ],
+ "parameters": 7759809,
+ "iters": 20000,
+ "model": "s14 (tools/ml/starless.py), fine-tuned from starless-2 in four rounds: star-corrected and denoised backgrounds made by an earlier star remover, places with stars left out of the loss; real star cutouts with their own shot noise, one star size per patch; real bright stars with halos and spikes, some made brighter and clipped; small nebulae and clusters that must stay; most patches denoised first, as crux feeds them"
+}

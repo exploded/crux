@@ -1,4 +1,5 @@
-"""Check crux's Rust inference against PyTorch on one bundle patch.
+"""Check crux's Rust inference against PyTorch on one bundle patch (denoiser or
+star remover: any network without a control channel).
 
     python tools/ml/check_rust.py --run .local/ml/runs/r1 --bundle <bundle> --crux <crux.exe with ml>
 """
@@ -45,7 +46,7 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         src, out = Path(d) / "patch.fits", Path(d) / "out.fits"
         write_fits(src, a)
-        subprocess.run([str(args.crux), "dev", "denoise", str(src), "--model", str(args.run / "denoise.onnx"), "--out", str(out),
+        subprocess.run([str(args.crux), "dev", "denoise", str(src), "--model", str(next(args.run.glob("*.onnx"))), "--out", str(out),
                         "--tile", str(a.shape[0]), "--noise", repr(p.noise_a), "--sky", repr(p.sky), "--fwhm", repr(p.fwhm)], check=True)
         _, got = B.read_fits_cube(out)
     got = got[0]

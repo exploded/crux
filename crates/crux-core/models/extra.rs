@@ -6,5 +6,5 @@ fn builtin_sharpen() -> Option<(&'static [u8], &'static str, &'static str)> {
 }
 
 fn builtin_starless() -> Option<(&'static [u8], &'static str, &'static str)> {
-    Some((include_bytes!("starless-2.onnx"), include_str!("starless-2.json"), "starless-2"))
+    Some((include_bytes!("starless-3.onnx"), include_str!("starless-3.json"), "starless-3"))
 }

@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 
 import bundles as B
-from model import FWHM_SCALE, UNet, parameters
+from model import FWHM_SCALE, Ema, UNet, parameters
 from train import finite
 
 KS = 25  # kernel side
@@ -70,59 +70,36 @@ def denoise_full(net, img: np.ndarray, sky: float, sigma: float, fwhm: float, de
     return out / np.maximum(wsum, 1e-6)
 
 
-def measure_fwhm(img: np.ndarray, sky: float, sigma: float, r: int = 8) -> float:
-    """Median second-moment FWHM of isolated bright unsaturated stars."""
-    from numpy.lib.stride_tricks import sliding_window_view as sw
-
-    win = sw(np.pad(img, 3, mode="edge"), (7, 7)).max((-1, -2))
-    peaks = np.argwhere((img == win) & (img - sky > 50 * sigma) & (img < 0.9))
-    yy, xx = np.mgrid[-r : r + 1, -r : r + 1]
-    out = []
-    for y, x in peaks[:: max(1, len(peaks) // 400)]:
-        if y < r or x < r or y >= img.shape[0] - r or x >= img.shape[1] - r:
-            continue
-        c = img[y - r : y + r + 1, x - r : x + r + 1] - sky
-        c = np.clip(c - np.median(c[[0, -1], :]), 0, None)
-        s = c.sum()
-        if s <= 0:
-            continue
-        mx, my = (c * xx).sum() / s, (c * yy).sum() / s
-        v = ((c * ((xx - mx) ** 2 + (yy - my) ** 2)).sum() / s) / 2
-        if v > 0:
-            out.append(2.3548 * math.sqrt(v))
-    return float(np.median(out)) if out else 3.0
-
-
 class Truth:
     def __init__(self, name, img, sky, sigma, fwhm):
         self.name, self.img, self.sky, self.sigma, self.fwhm = name, img, sky, sigma, fwhm
 
 
-def crux_fwhm(workspaces: list[Path]) -> dict[str, float]:
-    """Each master's FWHM as crux measures it (weighted over its frames,
-    from crux-integration.json), keyed by the master's file stem. The Rust
-    side feeds crux's own measurement, so training must use the same."""
-    out = {}
-    for j in (j for w in workspaces for j in Path(w).glob("*/crux-integration.json")):
-        for r in json.loads(j.read_text(encoding="utf-8")).values():
-            if r.get("fwhm"):
-                out[Path(r["out"]).stem] = float(r["fwhm"])
-    return out
+def crux_fwhm(table: Path, stems: list[str]) -> dict[str, float]:
+    """Each master's FWHM as crux measures it, from a JSON table of file
+    stem → pixels (`crux info <master>` prints it). The Rust side feeds
+    crux's own measurement, so training must use the same: a second-moment
+    FWHM is about 1.5× larger. Stops when a master is missing."""
+    known = json.loads(Path(table).read_text(encoding="utf-8")) if Path(table).is_file() else {}
+    missing = [s for s in stems if not known.get(s)]
+    if missing:
+        raise SystemExit(f"{table}: no FWHM for {', '.join(missing)} (measure each with `crux info` and add it)")
+    return {s: float(known[s]) for s in stems}
 
 
-def load_truths(folder: Path, denoiser: Path, cache: Path, device, workspaces: list[Path] | None = None) -> list[Truth]:
+def load_truths(folder: Path, denoiser: Path, cache: Path, device, table: Path | None = None) -> list[Truth]:
     cache.mkdir(parents=True, exist_ok=True)
-    known = crux_fwhm(workspaces or [Path(folder).parent.parent])
+    files = sorted(Path(folder).glob("*.fits"))
+    known = crux_fwhm(table or Path(folder).parent / "fwhm.json", [f.stem for f in files])
     ck = torch.load(denoiser, map_location=device)
     net = UNet(base=ck.get("base", 32), depth=ck.get("depth", 3)).to(device).eval()
     net.load_state_dict(ck["model"])
     out = []
-    for f in sorted(Path(folder).glob("*.fits")):
+    for f in files:
         c = cache / (f.stem + ".npz")
-        stem = f.stem.split("_", 1)[1] if not f.stem.startswith("masterLight") else f.stem
         if c.is_file() and c.stat().st_mtime > f.stat().st_mtime:
             z = np.load(c)
-            out.append(Truth(f.stem, z["img"], float(z["sky"]), float(z["sigma"]), known.get(stem, float(z["fwhm"]))))
+            out.append(Truth(f.stem, z["img"], float(z["sky"]), float(z["sigma"]), known[f.stem]))
             continue
         _, a = B.read_fits_cube(f)
         a = a[0]
@@ -131,13 +108,12 @@ def load_truths(folder: Path, denoiser: Path, cache: Path, device, workspaces: l
         a = np.ascontiguousarray(a[y0 : h - y0, x0 : w - x0])
         sky = float(np.median(a[::7, ::7]))
         sigma = B.noise_of(a[::1, ::1][:2048, :2048])
-        fw0 = measure_fwhm(a, sky, sigma)
+        fwhm = known[f.stem]
         t0 = time.time()
-        d = denoise_full(net, a, sky, sigma, fw0, device)
-        fwhm = measure_fwhm(d, sky, sigma)
+        d = denoise_full(net, a, sky, sigma, fwhm, device)
         np.savez(c, img=d.astype(np.float32), sky=sky, sigma=sigma, fwhm=fwhm)
-        print(f"  {f.stem}: {a.shape[1]}×{a.shape[0]}, noise {sigma:.2e}, FWHM {fw0:.2f} → {fwhm:.2f} px (denoised in {time.time() - t0:.0f} s)", flush=True)
-        out.append(Truth(f.stem, d, sky, sigma, known.get(stem, fwhm)))
+        print(f"  {f.stem}: {a.shape[1]}×{a.shape[0]}, noise {sigma:.2e}, FWHM {fwhm:.2f} px (denoised in {time.time() - t0:.0f} s)", flush=True)
+        out.append(Truth(f.stem, d, sky, sigma, fwhm))
     return out
 
 
@@ -282,7 +258,7 @@ def flux_loss(out: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--masters", type=Path, required=True)
-    ap.add_argument("--workspaces", type=Path, nargs="*", default=None, help="where crux-integration.json gives each master's FWHM (default: the masters folder's grandparent)")
+    ap.add_argument("--fwhm", type=Path, default=None, help="JSON table of each master's FWHM as crux measures it (default: fwhm.json beside the masters folder)")
     ap.add_argument("--bundles", type=Path, nargs="+", required=True)
     ap.add_argument("--exclude", nargs="*", default=["NGC 6188", "QHY9"], help="bundles left out of the noise bank")
     ap.add_argument("--denoiser", type=Path, required=True)
@@ -309,7 +285,7 @@ def main():
     # (the first runs' cache, made with r2, keeps its old name).
     tag = args.denoiser.parent.name
     cache = args.out.parent / ("deconv_cache" if tag == "r2-holdout-stl-qhy9" else f"deconv_cache_{tag}")
-    truths = load_truths(args.masters, args.denoiser, cache, device, args.workspaces)
+    truths = load_truths(args.masters, args.denoiser, cache, device, args.fwhm)
     truths = [t for t in truths if not any(k in t.name for k in args.skip_truths)]
     bank = noise_bank(args.bundles, args.exclude)
     print(f"{len(truths)} truths, {len(bank)} noise patches; FWHM (crux) " + ", ".join(f"{t.fwhm:.1f}" for t in truths), flush=True)
@@ -322,6 +298,7 @@ def main():
     print(f"U-Net, {parameters(net) / 1e6:.2f} M parameters", flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.iters, pct_start=0.05)
+    ema = Ema(net)
     args.out.mkdir(parents=True, exist_ok=True)
     t0, run = time.time(), 0.0
     for it in range(1, args.iters + 1):
@@ -334,16 +311,15 @@ def main():
         loss.backward()
         opt.step()
         sched.step()
+        ema.update(net)
         run = 0.98 * run + 0.02 * loss.item() if it > 1 else loss.item()
         if it % 1000 == 0 or it == args.iters:
-            net.eval()
             with torch.no_grad():
-                vl = sum(F.l1_loss(net(a), b).item() for a, b in val) / len(val)
+                vl = sum(F.l1_loss(ema.net(a), b).item() for a, b in val) / len(val)
                 vi = sum(F.l1_loss(a[:, :1], b).item() for a, b in val) / len(val)
-            net.train()
             print(f"{it:6d}  loss {run:.4f}  val {vl:.4f} (input as is: {vi:.4f})  {time.time() - t0:.0f} s", flush=True)
-            torch.save({"model": net.state_dict(), "base": args.base, "depth": args.depth, "inputs": 3, "iter": it}, args.out / "model.pt")
-    net = net.cpu().eval()
+            torch.save({"model": ema.net.state_dict(), "base": args.base, "depth": args.depth, "inputs": 3, "iter": it}, args.out / "model.pt")
+    net = ema.net.cpu().eval()
     x = torch.zeros(1, 3, 64, 64)
     torch.onnx.export(net, x, args.out / "sharpen.onnx", input_names=["input"], output_names=["output"],
                       dynamic_axes={"input": {2: "h", 3: "w"}, "output": {2: "h", 3: "w"}}, opset_version=17, dynamo=False)
