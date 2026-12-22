@@ -81,13 +81,24 @@ FWHM ÷ 4, in 512 px tiles blended over 32 px.
 
 ## Star corrector (`deconv.py`)
 
-Truths are the centres (70%) of crux's own masters, exported with `crux dev
-export-fits` and denoised with the denoiser. Each input is a truth patch
-blurred by a random aberration kernel (elongation, a coma tail, both, or
-none), plus real stack noise from the bundles (half-stack differences). A
+Truths are painted: a master with its stars taken out (made as for the star
+remover, below), with real stars put on it that have been made round. Each
+input is a truth blurred by a random aberration kernel, plus real stack noise
+from the bundles (half-stack differences) and the stars' own shot noise. A
 "sharpen" control channel picks between correcting shapes only and also
-undoing extra symmetric blur. Truths are shrunk up to 2.6× so small stars
-are covered, and a flux term keeps every star's light.
+undoing extra symmetric blur. A flux term keeps every star's light.
+
+- **Round stars.** Each star stamp is averaged over rotations about its
+  centre, leaving out neighbours; further out over four, which keeps
+  diffraction spikes. Stars straight from masters won't do: even near the
+  centre their median eccentricity is 0.4, and a network that learns from
+  them stops correcting early.
+- **Kernels** are elongation, a coma tail, both, light spread three ways
+  (pinched or tilted optics) or none, and their size goes with the star's.
+  In fixed pixels, small stars only ever saw extreme errors, and mild ones
+  weren't corrected.
+- **Faint stars** (`--p-faint` of the patches get many near the noise).
+  Without them the network took faint stars for noise and removed them.
 
 `fwhm.json`, beside the `masters` folder, gives each master's FWHM in pixels
 by file stem, as `crux info <master>` prints it. crux feeds the network its
@@ -95,12 +106,15 @@ own measurement, so training must use the same one; the trainers stop if a
 master is missing from the table.
 
 ```powershell
-..\..\.local\ml\venv\Scripts\python deconv.py --masters <workspace>\train\masters --bundles <workspace>\train --denoiser ..\..\.local\ml\runs\r9\model.pt --out ..\..\.local\ml\runs\d5 --max-scale 2.6 --p-scale 0.7 --flux-weight 0.2 --camera-share 0.9
+..\..\.local\ml\venv\Scripts\python deconv.py --masters <workspace>\train\masters --bundles <workspace>\train --denoiser ..\..\.local\ml\runs\r9\model.pt --corrector ..\..\.local\ml\runs\d5\model.pt --remover ..\..\.local\ml\runs\s14\model.pt --init ..\..\.local\ml\runs\d9\model.pt --iters 14000 --out ..\..\.local\ml\runs\d10
 bash eval_sharpen.sh ..\..\.local\ml\runs\d5 <crux.exe> <scratch> <workspace>\train
 ```
 
-`eval_sharpen.sh` prints crux's 3 × 3 FWHM/eccentricity and the flux kept
-on M 17 H and the held-out NGC 6188 (STL-11000M) and NGC 3324 (QHY9).
+`eval_sharpen.sh` prints crux's 3 × 3 FWHM/eccentricity, the flux kept, dark
+rings and the faint stars' light kept (`faint_kept.py`) on M 17 H and the
+held-out NGC 6188 (STL-11000M) and NGC 3324 (QHY9). Look at every one of
+them: the first run with round stars had the best shapes and lost 40% of
+the faintest stars' light.
 
 ## Star remover (`starless.py`)
 
@@ -148,7 +162,7 @@ files crux has written.
 ## Putting a model into crux
 
 Copy the `.onnx` and a trimmed `.json` into `crates/crux-core/models/` with
-a new version number (e.g. `sharpen-3`), and name it in `models/extra.rs`
+a new version number (e.g. `sharpen-4`), and name it in `models/extra.rs`
 (the denoiser is in `render/net.rs`). The version tag is part of every
 cache key, so results from the old model are remade. `export.py` turns any
 checkpoint into ONNX + JSON.

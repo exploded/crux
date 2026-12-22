@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as F
 
 import bundles as B
-from deconv import crux_fwhm, noise_bank
+from bundles import crux_fwhm, noise_bank
 from model import FWHM_SCALE, Ema, UNet, parameters
 from train import finite
 
@@ -379,50 +379,62 @@ class Maker:
         nz = torch.rot90(self.bank[rng.randrange(len(self.bank))], rng.randrange(4))
         return (nz.flip(1) if rng.random() < 0.5 else nz)[: self.a.crop, : self.a.crop]
 
+    def scene(self, C: int, rng: random.Random, gen):
+        """One star field for a `C`² patch, `f` times larger so that it can be
+        shrunk: (master, f, stars, background, where the background counts,
+        full scale, star FWHM)."""
+        a = self.a
+        g = rng.choice(self.bgs)
+        f = rng.uniform(1.0, 2.2) if rng.random() < 0.6 else 1.0
+        c = int(math.ceil(C * f)) + 1
+        h, w = g.img.shape
+        y, x = rng.randrange(h - c), rng.randrange(w - c)
+        bg, use = g.img[y : y + c, x : x + c], g.use[y : y + c, x : x + c]
+        # Stars per 128² px of the master, from sparse to crowded.
+        count = int(rng.choice([rng.uniform(2, 15), rng.uniform(15, 60), rng.uniform(60, 160)]) * (c / 128) ** 2)
+        size = math.exp(rng.uniform(math.log(2.4), math.log(8.0))) if a.one_size else None
+        real = rng.randrange(len(self.bright)) if len(self.bright) and rng.random() < a.p_real else None
+        if real is not None and a.one_size:
+            size = self.bright_fwhm[real]
+        st, fw = self.stars.paint(c, count, g.sigma, a.faint, 3000.0, a.over, gen, size)
+        if rng.random() < a.p_nebula:
+            bg = bg.clone()
+            for _ in range(rng.randint(1, 3)):
+                peak = g.sigma * math.exp(rng.uniform(math.log(5), math.log(3000)))
+                bg += min(peak, 0.6) * compact_nebula(c, fw or g.fwhm, rng, gen, bg.device)
+        full = 1.0
+        if real is not None:
+            # Some far brighter than any in the bank and cut off low, as
+            # under a bright sky: wide flat discs with a halo.
+            clipped = rng.random() < a.saturate
+            if clipped:
+                level = math.exp(rng.uniform(math.log(400), math.log(10000)))
+                full = min(1.0, g.sky + g.sigma * level)
+                # And the ones just bright enough to clip.
+                st = st + self.stars.paint(c, rng.randint(1, 12), g.sigma, level, 8 * level, 15.0, gen, size)[0]
+            for _ in range(rng.randint(1, 4)):
+                s = torch.rot90(self.bright[int(rng.choice(self.alike[real]))], rng.randrange(4))
+                s = s.flip(1) if rng.random() < 0.5 else s
+                m = s.shape[0]
+                cy, cx = rng.randrange(c) - m // 2, rng.randrange(c) - m // 2
+                ya, xa, yb, xb = max(0, cy), max(0, cx), min(c, cy + m), min(c, cx + m)
+                st[ya:yb, xa:xb] += (math.exp(rng.uniform(0, math.log(8))) if clipped else rng.uniform(0.3, 1.2)) * s[ya - cy : yb - cy, xa - cx : xb - cx]
+        return g, f, st, bg, use, full, fw or g.fwhm
+
+    @staticmethod
+    def fit(t: torch.Tensor, f: float, C: int, rng: random.Random) -> torch.Tensor:
+        """Planes [k, c, c] shrunk by `f` to `C`², turned and flipped at random."""
+        t = F.adaptive_avg_pool2d(t[None], (C, C)) if f > 1.0 else t[None, :, :C, :C]
+        t = t.flip(-1) if rng.random() < 0.5 else t
+        return torch.rot90(t, rng.randrange(4), (-2, -1))[0]
+
     @torch.no_grad()
     def __call__(self, n: int, rng: random.Random, gen):
         a, C = self.a, self.a.crop
         xs, ys, us, sig, sky, fws = [], [], [], [], [], []
         for _ in range(n):
-            g = rng.choice(self.bgs)
-            f = rng.uniform(1.0, 2.2) if rng.random() < 0.6 else 1.0
-            c = int(math.ceil(C * f)) + 1
-            h, w = g.img.shape
-            y, x = rng.randrange(h - c), rng.randrange(w - c)
-            bg, use = g.img[y : y + c, x : x + c], g.use[y : y + c, x : x + c]
-            # Stars per 128² px of the master, from sparse to crowded.
-            count = int(rng.choice([rng.uniform(2, 15), rng.uniform(15, 60), rng.uniform(60, 160)]) * (c / 128) ** 2)
-            size = math.exp(rng.uniform(math.log(2.4), math.log(8.0))) if a.one_size else None
-            real = rng.randrange(len(self.bright)) if len(self.bright) and rng.random() < a.p_real else None
-            if real is not None and a.one_size:
-                size = self.bright_fwhm[real]
-            st, fw = self.stars.paint(c, count, g.sigma, a.faint, 3000.0, a.over, gen, size)
-            if rng.random() < a.p_nebula:
-                bg = bg.clone()
-                for _ in range(rng.randint(1, 3)):
-                    peak = g.sigma * math.exp(rng.uniform(math.log(5), math.log(3000)))
-                    bg += min(peak, 0.6) * compact_nebula(c, fw or g.fwhm, rng, gen, bg.device)
-            full = 1.0
-            if real is not None:
-                # Some far brighter than any in the bank and cut off low, as
-                # under a bright sky: wide flat discs with a halo.
-                clipped = rng.random() < a.saturate
-                if clipped:
-                    level = math.exp(rng.uniform(math.log(400), math.log(10000)))
-                    full = min(1.0, g.sky + g.sigma * level)
-                    # And the ones just bright enough to clip.
-                    st = st + self.stars.paint(c, rng.randint(1, 12), g.sigma, level, 8 * level, 15.0, gen, size)[0]
-                for _ in range(rng.randint(1, 4)):
-                    s = torch.rot90(self.bright[int(rng.choice(self.alike[real]))], rng.randrange(4))
-                    s = s.flip(1) if rng.random() < 0.5 else s
-                    m = s.shape[0]
-                    cy, cx = rng.randrange(c) - m // 2, rng.randrange(c) - m // 2
-                    ya, xa, yb, xb = max(0, cy), max(0, cx), min(c, cy + m), min(c, cx + m)
-                    st[ya:yb, xa:xb] += (math.exp(rng.uniform(0, math.log(8))) if clipped else rng.uniform(0.3, 1.2)) * s[ya - cy : yb - cy, xa - cx : xb - cx]
-            t = torch.stack([torch.minimum(bg + st, bg.clamp(min=full)), bg, use.float()])[None]
-            t = F.adaptive_avg_pool2d(t, (C, C)) if f > 1.0 else t[..., :C, :C]
-            t = t.flip(-1) if rng.random() < 0.5 else t
-            t = torch.rot90(t, rng.randrange(4), (-2, -1))[0]
+            g, f, st, bg, use, full, fw = self.scene(C, rng, gen)
+            t = self.fit(torch.stack([torch.minimum(bg + st, bg.clamp(min=full)), bg, use.float()]), f, C, rng)
             s = g.sigma * rng.uniform(0.3, 1.5) / f
             nz = self.noise(rng) * s
             extra = 0.0
@@ -438,7 +450,7 @@ class Maker:
             us.append(t[2] > 0.99)
             sig.append(s)
             sky.append(g.sky)
-            fws.append((fw or g.fwhm) / f)
+            fws.append(fw / f)
         x, y, u = torch.stack(xs), torch.stack(ys), torch.stack(us)
         sig, sky, fws = (torch.tensor(v, device=x.device, dtype=torch.float32)[:, None, None] for v in (sig, sky, fws))
         # Some as crux feeds them: already denoised, and told the noise left.

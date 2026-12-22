@@ -1,6 +1,6 @@
 """Compare stars before and after a crux network, from FITS exports:
 total flux in a wide aperture (sharpening moves light, it mustn't make or
-lose it), and a corner crop for looking at.
+lose it), dark rings round stars, and a corner crop for looking at.
 
     python starcheck.py original.fits processed.fits [more.fits] --png out.png
 """
@@ -47,6 +47,28 @@ def flux(img, y, x, r=16, r_in=22, r_out=30):
     return float((c[d <= r] - bg).sum())
 
 
+def rings(img, orig, pk, sigma) -> np.ndarray:
+    """How far each star's mean profile dips under the sky around it, more
+    than in the original, in noise σ: a dark ring left by sharpening."""
+    n = 24
+    yy, xx = np.mgrid[-n : n + 1, -n : n + 1]
+    k = np.hypot(yy, xx).round().astype(int)
+    m = k <= n
+    out = []
+    for y, x in pk:
+        dip = []
+        for v in (img, orig):
+            c = v[y - n : y + n + 1, x - n : x + n + 1]
+            if c.shape != k.shape:
+                break
+            # Medians round each circle, so neighbours don't count.
+            prof = np.array([np.median(c[k == i]) for i in range(n + 1)])
+            dip.append(max(0.0, np.median(prof[18:]) - prof[3:18].min()) / sigma)
+        if len(dip) == 2:
+            out.append(dip[0] - dip[1])
+    return np.array(out or [0.0])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("files", nargs="+", type=Path)
@@ -66,7 +88,8 @@ def main():
     for f, im in zip(args.files[1:], imgs[1:]):
         r = np.array([flux(im, y, x, R, R + 6, R + 14) for y, x in pk]) / base
         r = r[np.isfinite(r)]
-        print(f"  {f.name}: flux kept median {np.median(r):.4f} (10–90%: {np.percentile(r, 10):.3f}–{np.percentile(r, 90):.3f})")
+        dip = rings(im, a, pk, sigma)
+        print(f"  {f.name}: flux kept median {np.median(r):.4f} (10–90%: {np.percentile(r, 10):.3f}–{np.percentile(r, 90):.3f}); dark rings median {np.median(dip):+.2f}σ, worst 5% {np.percentile(dip, 95):+.2f}σ")
     if args.png:
         x0, y0, n = args.corner[0], args.corner[1], args.size
         crops = [im[y0 : y0 + n, x0 : x0 + n] for im in imgs]

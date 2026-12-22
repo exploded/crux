@@ -270,3 +270,29 @@ def sample(pair: Pair, i: int, aug: Aug, rng: random.Random) -> tuple[np.ndarray
     xa = forward(a, pair.sky, na)
     xb = forward(b, pair.sky, na)
     return np.ascontiguousarray(xa, np.float32), np.ascontiguousarray(xb, np.float32), fwhm
+
+
+def crux_fwhm(table: Path, stems: list[str]) -> dict[str, float]:
+    """Each master's FWHM as crux measures it, from a JSON table of file
+    stem → pixels (`crux info <master>` prints it). The Rust side feeds
+    crux's own measurement, so training must use the same: a second-moment
+    FWHM is about 1.5× larger. Stops when a master is missing."""
+    known = json.loads(Path(table).read_text(encoding="utf-8")) if Path(table).is_file() else {}
+    missing = [s for s in stems if not known.get(s)]
+    if missing:
+        raise SystemExit(f"{table}: no FWHM for {', '.join(missing)} (measure each with `crux info` and add it)")
+    return {s: float(known[s]) for s in stems}
+
+
+def noise_bank(roots: list[Path], exclude: list[str]) -> list[np.ndarray]:
+    """Unit-σ real stack noise: (A − B) / √(σA² + σB²) from bundle pairs."""
+    bank = []
+    for p in load_all(roots):
+        if any(e.lower() in p.bundle.lower() for e in exclude):
+            continue
+        s = math.sqrt(p.noise_a**2 + p.noise_b**2)
+        for i in range(0, len(p.a), 3):
+            d = (p.a[i] - p.b[i]) / s
+            # Stars and nebula cancel; clip what's left of bright residues.
+            bank.append(np.clip(d, -6, 6).astype(np.float32))
+    return bank

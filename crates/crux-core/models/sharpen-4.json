@@ -1,0 +1,16 @@
+{
+ "format": "crux-sharpen",
+ "version": 1,
+ "k": 3.0,
+ "fwhm_scale": 4.0,
+ "multiple": 16,
+ "inputs": [
+  "asinh((v - sky) / (k * noise))",
+  "fwhm / fwhm_scale",
+  "sharpen (0 = correct only, 1 = also tighten)"
+ ],
+ "parameters": 1925601,
+ "iters": 14000,
+ "flux_weight": 0.2,
+ "model": "d10 (tools/ml/deconv.py), fine-tuned from sharpen-3 in four rounds: starless denoised backgrounds with real stars made round painted on, many of them near the noise; random aberration kernels (elongation, coma, light spread three ways) sized by the star; stack noise and shot noise; flux-conservation term"
+}
