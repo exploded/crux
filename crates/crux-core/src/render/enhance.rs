@@ -187,7 +187,7 @@ pub fn apply(t: &Target, out: &Path, s: &EnhanceSettings, progress: &(dyn Fn(Pro
             }
         }
         tidy(&dir, &ch, &mh, &fin);
-        res.masters[i].path = fin;
+        res.masters[i].original = Some(std::mem::replace(&mut res.masters[i].path, fin));
     }
     Ok(res)
 }
@@ -418,7 +418,7 @@ mod tests {
             .collect();
         let master = dir.join("m.xisf");
         crate::xisf::write_image(&master, &Image::from_data(w, h, data), &Header::default(), None).unwrap();
-        let t = Target { object: "Test".into(), masters: vec![super::super::Master { channel: "L".into(), filter: "L".into(), path: master.clone(), frames: 3, exposure: 900.0, starless: None, noise: 0.0 }] };
+        let t = Target { object: "Test".into(), masters: vec![super::super::Master { channel: "L".into(), filter: "L".into(), path: master.clone(), frames: 3, exposure: 900.0, original: None, starless: None, noise: 0.0 }] };
         let s = EnhanceSettings { denoise: true, denoise_amount: 1.0, sharpen: Sharpen::Off, ..Default::default() };
         let e = apply(&t, &dir, &s, &|_| {}, &AtomicBool::new(false)).unwrap();
         let full = crate::read_image(&e.masters[0].path).unwrap();

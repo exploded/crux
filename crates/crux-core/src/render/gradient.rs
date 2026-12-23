@@ -191,8 +191,12 @@ pub fn bin_valid(img: &Image, f: usize) -> (usize, usize, Vec<f32>) {
     let f = f.max(1);
     let (bw, bh) = (img.width / f, img.height / f);
     let mut out = vec![f32::NAN; bw * bh];
-    for by in 0..bh {
-        for bx in 0..bw {
+    if bw == 0 {
+        return (bw, bh, out);
+    }
+    use rayon::prelude::*;
+    out.par_chunks_mut(bw).enumerate().for_each(|(by, row)| {
+        for (bx, o) in row.iter_mut().enumerate() {
             let (mut s, mut n) = (0f64, 0usize);
             for y in by * f..(by + 1) * f {
                 for &v in &img.row(y)[bx * f..(bx + 1) * f] {
@@ -203,10 +207,10 @@ pub fn bin_valid(img: &Image, f: usize) -> (usize, usize, Vec<f32>) {
                 }
             }
             if n * 2 >= f * f {
-                out[by * bw + bx] = (s / n as f64) as f32;
+                *o = (s / n as f64) as f32;
             }
         }
-    }
+    });
     (bw, bh, out)
 }
 

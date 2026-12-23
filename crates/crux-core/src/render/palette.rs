@@ -68,6 +68,10 @@ pub struct Stats {
     /// from sky (`auto_stretch`): a denoised master's own noise is too low
     /// for that, and `noise` would weaken the mixer's stretch.
     pub sky_noise: f64,
+    /// For a denoised or star-corrected master: the original's spread (σ)
+    /// over `COARSE` px blocks, the least `stretch_sigma` may be (0 if the
+    /// master is the original). See `coarse_sigma`.
+    pub coarse: f64,
     /// Proxy median and signal level (95th percentile), and the sorted
     /// proxy samples for the dark reference.
     pub p_median: f64,
@@ -92,14 +96,40 @@ impl Stats {
         let mut all: Vec<f32> = proxy.iter().copied().filter(|x| x.is_finite()).collect();
         all.sort_by(|a, b| a.total_cmp(b));
         let sorted = trim_clipped(&all, ZERO_FLOOR).to_vec();
-        Stats { median, mad, noise: 0.0, sky_noise: 0.0, p_median: quantile_of_sorted(&sorted, 0.5), p_high: quantile_of_sorted(&sorted, SIGNAL_QUANTILE), sorted }
+        Stats { median, mad, noise: 0.0, sky_noise: 0.0, coarse: 0.0, p_median: quantile_of_sorted(&sorted, 0.5), p_high: quantile_of_sorted(&sorted, SIGNAL_QUANTILE), sorted }
     }
 }
 
-/// The noise that sets the black point: the larger of the MAD-based sigma
-/// and the integration's own estimate.
+/// Block size for `coarse_sigma`, in master pixels: a block's mean keeps a
+/// fifth of the pixel noise, what the default 80% denoise leaves.
+pub const COARSE: usize = 5;
+
+/// The spread (1.4826 × MAD) of a master's `COARSE` px block means (NaN =
+/// empty): its structure and a fifth of its noise.
+///
+/// The MAD of a denoised master falls as the networks get better, so the
+/// same data was stretched harder and the noise that was left came back up
+/// (two faint-sky H-alpha panels: MAD −12% and −14% with a cleaner star
+/// corrector, grain in the finished picture +15% and +18%). The original's
+/// block spread hardly depends on the networks (only through the star
+/// layer taken off it). On ten channels from three cameras it was 1.00–1.09
+/// of the MAD sigma the stretch was tuned with (4 px: 1.01–1.29, 8 px:
+/// 0.78–1.06).
+pub fn coarse_sigma(blocks: &[f32]) -> f64 {
+    let mut v: Vec<f32> = blocks.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.len() < 100 {
+        return 0.0;
+    }
+    let med = crate::stats::median_mut(&mut v);
+    v.iter_mut().for_each(|x| *x = (*x - med as f32).abs());
+    1.4826 * crate::stats::median_mut(&mut v) as f64
+}
+
+/// The noise that sets the black point: the larger of the MAD-based sigma,
+/// the integration's own estimate and, for an enhanced master, the
+/// original's `coarse_sigma`.
 pub fn stretch_sigma(s: &Stats) -> f64 {
-    (1.4826 * s.mad).max(if s.noise > 0.0 { s.noise } else { 0.0 }).max(1.0e-7)
+    (1.4826 * s.mad).max(if s.noise > 0.0 { s.noise } else { 0.0 }).max(s.coarse).max(1.0e-7)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -814,6 +844,25 @@ mod tests {
             process(&[&h, &o, &s], &c, &mut r, &mut g, &mut b);
             assert!((r[0] - g[0]).abs() < 1e-5 && (g[0] - b[0]).abs() < 1e-5, "{}: {r:?} {g:?} {b:?}", pr.name);
         }
+    }
+
+    #[test]
+    fn a_cleaner_master_is_not_stretched_harder_than_its_original_allows() {
+        let px: Vec<f32> = (0..4000).map(|i| 0.01 + 1.0e-4 * ((i * 37 % 101) as f32 / 50.0 - 1.0)).collect();
+        let mad = Stats::measure(&px, &px);
+        // Two networks, one leaving less noise: without the original the
+        // cleaner one is stretched harder; with it both get the same.
+        let of = |mad_scale: f64, coarse: f64| Stats { mad: mad.mad * mad_scale, coarse, ..mad.clone() };
+        assert!(stretch_sigma(&of(0.8, 0.0)) < stretch_sigma(&of(0.9, 0.0)));
+        let floor = 1.4826 * mad.mad;
+        assert_eq!(stretch_sigma(&of(0.8, floor)), stretch_sigma(&of(0.9, floor)));
+        // It's only a floor: a noisier master keeps its own spread.
+        assert_eq!(stretch_sigma(&of(3.0, floor)), stretch_sigma(&of(3.0, 0.0)));
+        // Empty blocks don't count, and too few blocks say nothing.
+        let mut blocks = px.clone();
+        blocks.extend([f32::NAN; 3000]);
+        assert!((coarse_sigma(&blocks) - floor).abs() < 1e-7);
+        assert_eq!(coarse_sigma(&px[..50]), 0.0);
     }
 
     #[test]

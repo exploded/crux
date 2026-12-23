@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bump whenever `prepare` produces different results.
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 const MAGIC: &[u8; 8] = b"CRUXPREP";
 
 /// Where a target's prepared cache lives.
@@ -79,6 +79,8 @@ struct StatsHead {
     noise: f64,
     #[serde(default)]
     sky_noise: f64,
+    #[serde(default)]
+    coarse: f64,
     p_median: f64,
     p_high: f64,
     sorted: usize,
@@ -123,7 +125,7 @@ fn img_head(i: &Image) -> ImgHead {
 }
 
 fn stats_head(s: &Stats) -> StatsHead {
-    StatsHead { median: s.median, mad: s.mad, noise: s.noise, sky_noise: s.sky_noise, p_median: s.p_median, p_high: s.p_high, sorted: s.sorted.len() }
+    StatsHead { median: s.median, mad: s.mad, noise: s.noise, sky_noise: s.sky_noise, coarse: s.coarse, p_median: s.p_median, p_high: s.p_high, sorted: s.sorted.len() }
 }
 
 fn paint_head(p: &Paint) -> PaintHead {
@@ -243,7 +245,7 @@ pub fn load(file: &Path, sig: &str) -> Option<Prepared> {
         Some(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
     };
     let mut img = |h: &ImgHead| -> Option<Image> { Some(Image { width: h.w, height: h.h, data: take(h.w * h.h)?, adu_scale: h.adu }) };
-    let stats = |h: &StatsHead, sorted: Vec<f32>| Stats { median: h.median, mad: h.mad, noise: h.noise, sky_noise: h.sky_noise, p_median: h.p_median, p_high: h.p_high, sorted };
+    let stats = |h: &StatsHead, sorted: Vec<f32>| Stats { median: h.median, mad: h.mad, noise: h.noise, sky_noise: h.sky_noise, coarse: h.coarse, p_median: h.p_median, p_high: h.p_high, sorted };
     let mut channels = Vec::new();
     for c in &head.channels {
         let raw_proxy = img(&c.raw_proxy)?;
@@ -264,7 +266,7 @@ pub fn load(file: &Path, sig: &str) -> Option<Prepared> {
         };
         channels.push(Channel {
             name: c.name.clone(),
-            master: Master { channel: c.channel.clone(), filter: c.filter.clone(), path: c.path.clone(), frames: c.frames, exposure: c.exposure, starless: None, noise: st.sky_noise },
+            master: Master { channel: c.channel.clone(), filter: c.filter.clone(), path: c.path.clone(), frames: c.frames, exposure: c.exposure, original: None, starless: None, noise: st.sky_noise },
             full: None,
             raw_proxy,
             proxy,
@@ -393,8 +395,10 @@ mod tests {
             }
             let p = dir.join(format!("m_{c}.xisf"));
             crate::xisf::write_image(&p, &img, &Header::default(), None).unwrap();
-            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, starless: None, noise: 0.0 });
+            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.0 });
         }
+        // As if enhanced, so the original's spread is cached too.
+        masters[0].original = Some(masters[0].path.clone());
         let t = Target { object: "Test".into(), masters };
         let (g, st) = (GradientSettings::default(), StarSettings::default());
         let fresh = super::super::prepare(&t, &g, &st, false, &AtomicBool::new(false)).unwrap();
@@ -408,6 +412,9 @@ mod tests {
         assert_eq!((a.r, a.g, a.b), (b.r, b.g, b.b));
         assert!(fresh.n_stars > 0 && fresh.paint_proxy.is_some(), "the test should exercise the star paths");
         assert_eq!(back.n_stars, fresh.n_stars);
+        let coarse = |p: &Prepared| (p.channels[0].stats.coarse, p.channels[0].stats_starless.as_ref().unwrap().coarse);
+        assert!(coarse(&fresh).0 > 0.0 && coarse(&fresh).1 > 0.0);
+        assert_eq!(coarse(&back), coarse(&fresh));
         assert_eq!(back.star_info.len(), fresh.star_info.len());
         assert_eq!(back.channels[0].crop.data, fresh.channels[0].crop.data);
         assert_eq!(back.channels[1].stats.sorted, fresh.channels[1].stats.sorted);

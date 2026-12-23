@@ -48,6 +48,9 @@ pub struct Master {
     /// The filter as the headers name it.
     pub filter: String,
     pub path: PathBuf,
+    /// The master as integrated, once `enhance` has pointed `path` at the
+    /// denoised or star-corrected one.
+    pub original: Option<PathBuf>,
     pub frames: usize,
     pub exposure: f64,
     /// The network starless version of this master (`starnet`), when the
@@ -93,6 +96,7 @@ pub fn targets(out: &Path) -> Vec<Target> {
             path: r.out.clone(),
             frames: r.frames.len(),
             exposure: r.total_exposure,
+            original: None,
             starless: None,
             noise: if r.noise_master.is_finite() && r.noise_master > 0.0 { r.noise_master / 65535.0 } else { 0.0 },
         });
@@ -108,6 +112,7 @@ pub fn targets(out: &Path) -> Vec<Target> {
             path: r.out.clone(),
             frames: r.frames,
             exposure: r.exposure,
+            original: None,
             starless: None,
             noise: 0.0,
         });
@@ -229,6 +234,7 @@ pub fn targets_from_masters(dir: &Path, object: &str) -> Vec<Target> {
             path: p.clone(),
             frames: h.i64("NCOMBINE").unwrap_or(0).max(0) as usize,
             exposure: h.f64("EXPTIME").unwrap_or(0.0),
+            original: None,
             starless: None,
             noise,
         });
@@ -441,6 +447,19 @@ fn fill_coverage(read: &mut [(&Master, Image, Option<Image>)], names: &[String])
     out
 }
 
+/// An enhanced master's original in `palette::COARSE` px block means, with
+/// the same gradient correction, and those less the enhanced master's. `None`
+/// when `img` is the original, or the original can't be read.
+fn original_blocks(m: &Master, img: &Image, model: Option<&Model>) -> Option<(Vec<f32>, Vec<f32>)> {
+    let mut o = crate::read_image(m.original.as_ref()?).ok().filter(|o| (o.width, o.height) == (img.width, img.height))?;
+    if let Some(md) = model {
+        md.apply(&mut o);
+    }
+    let orig = gradient::bin_valid(&o, palette::COARSE).2;
+    let less = orig.iter().zip(gradient::bin_valid(img, palette::COARSE).2).map(|(a, b)| a - b).collect();
+    Some((orig, less))
+}
+
 /// Read and correct a target's masters. `keep_full` keeps the
 /// full-resolution channels for a final render.
 pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_full: bool, cancel: &AtomicBool) -> Result<Prepared> {
@@ -467,7 +486,7 @@ pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_
         if cancel.load(Ordering::Relaxed) {
             anyhow::bail!("cancelled");
         }
-        let img = crate::xisf::read_image(&m.path).with_context(|| format!("read {}", m.path.display()))?;
+        let img = crate::read_image(&m.path).with_context(|| format!("read {}", m.path.display()))?;
         match size {
             None => size = Some((img.width, img.height)),
             Some(s) => anyhow::ensure!(s == (img.width, img.height), "{} is {}×{}, the other masters {}×{}: they must be registered to one reference", m.path.display(), img.width, img.height, s.0, s.1),
@@ -567,6 +586,13 @@ pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_
                 laps.lap("proxy");
                 let mut stats = Stats::measure(&img.data, &px.data);
                 stats.sky_noise = m.noise;
+                // How the original master differs from the enhanced one, in
+                // blocks: what keeps the stretch from following the networks.
+                let undo = original_blocks(m, &img, model.as_ref());
+                if let Some((orig, _)) = &undo {
+                    stats.coarse = palette::coarse_sigma(orig);
+                }
+                let undo = undo.map(|u| u.1);
                 laps.lap("stats");
                 let noise_full = crate::process::combine::noise_of(&img);
                 let noise_proxy = crate::process::combine::noise_of(&px);
@@ -583,7 +609,7 @@ pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_
                 laps.lap("starless");
                 let nebula = sl.as_ref().map(|s| stars::glow_nebula(s, &img, &discs, noise_full)).unwrap_or_default();
                 laps.lap("glows around nebula");
-                (m, img, raw_proxy, model, report, px, stats, noise_full, noise_proxy, sl, nebula)
+                (m, img, raw_proxy, model, report, px, stats, noise_full, noise_proxy, sl, nebula, undo)
             })
             .collect()
     };
@@ -597,7 +623,7 @@ pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_
         use rayon::prelude::*;
         first
             .into_par_iter()
-            .map(|(m, img, raw_proxy, model, report, px, stats, noise_full, noise_proxy, sl, _)| {
+            .map(|(m, img, raw_proxy, model, report, px, stats, noise_full, noise_proxy, sl, _, undo)| {
                 let laps = crate::timing::Laps::new(format!("prepare {}", m.channel));
                 let sl = sl.map(|mut s| {
                     stars::remove_glows(&mut s, &img, &discs, noise_full, &keep);
@@ -605,7 +631,20 @@ pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_
                 });
                 laps.lap("glows removed");
                 let sl_proxy = sl.as_ref().map(|s| proxy(s, PROXY_MAX));
-                let stats_starless = sl.as_ref().zip(sl_proxy.as_ref()).map(|(s, sp)| Stats { sky_noise: m.noise, ..Stats::measure(&s.data, &sp.data) });
+                let stats_starless = sl.as_ref().zip(sl_proxy.as_ref()).map(|(s, sp)| {
+                    let coarse = undo.as_ref().map_or(0.0, |u| {
+                        let b = gradient::bin_valid(s, palette::COARSE).2;
+                        palette::coarse_sigma(&b.iter().zip(u).map(|(a, d)| a + d).collect::<Vec<f32>>())
+                    });
+                    Stats { sky_noise: m.noise, coarse, ..Stats::measure(&s.data, &sp.data) }
+                });
+                if timing {
+                    for (what, s) in [("with stars", Some(&stats)), ("starless", stats_starless.as_ref())] {
+                        if let Some(s) = s {
+                            eprintln!("prepare {}: {what}: spread {:.2} ADU, original's in blocks {:.2}, median {:.1}", m.channel, 1.4826 * s.mad * 65535.0, s.coarse * 65535.0, s.median * 65535.0);
+                        }
+                    }
+                }
                 laps.lap("starless stats");
                 let crop = cut(&img);
                 let crop_starless = sl.as_ref().map(&cut);
@@ -1759,6 +1798,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_enhanced_master_keeps_the_originals_block_spread() {
+        let dir = std::env::temp_dir().join(format!("crux-coarse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (640, 480);
+        // Slow structure, plus pixel noise that the enhanced copies have less of.
+        let write = |name: &str, noise: f32| {
+            let mut img = Image::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let n = ((x * 7919 + y * 104_729 + x * y * 31) % 1009) as f32 / 504.5 - 1.0;
+                    img.data[y * w + x] = 0.01 + 2.0e-4 * ((x as f32 / 40.0).sin() * (y as f32 / 35.0).cos()) + noise * n;
+                }
+            }
+            let p = dir.join(name);
+            crate::xisf::write_image(&p, &img, &Header::default(), None).unwrap();
+            p
+        };
+        let (orig, a, b) = (write("o.xisf", 1.0e-3), write("a.xisf", 1.0e-4), write("b.xisf", 0.0));
+        let sigma = |path: &PathBuf, original: Option<&PathBuf>| {
+            let m = Master { channel: "L".into(), filter: "L".into(), path: path.clone(), original: original.cloned(), frames: 1, exposure: 300.0, starless: None, noise: 0.0 };
+            let t = Target { object: "Test".into(), masters: vec![m] };
+            let g = GradientSettings { enabled: false, ..Default::default() };
+            let p = prepare(&t, &g, &stars::StarSettings::default(), false, &AtomicBool::new(false)).unwrap();
+            (palette::stretch_sigma(&p.channels[0].stats), p.channels[0].stats.coarse)
+        };
+        // The original has no floor, and its own spread is above it.
+        let (s0, c0) = sigma(&orig, None);
+        assert_eq!(c0, 0.0);
+        let (sa, ca) = sigma(&a, Some(&orig));
+        let (sb, cb) = sigma(&b, Some(&orig));
+        assert!(ca > 0.0 && ca < s0, "{ca} {s0}");
+        assert_eq!(ca, cb);
+        assert!(sa >= ca && sb >= cb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn exposure_summary_counts_each_sub_once() {
         let row = |c: &str, n: &str, t: f64| (c.to_string(), n.to_string(), None, t);
         // Mono SHO, one sub length.
@@ -1851,7 +1928,7 @@ mod tests {
             }
             let p = dir.join(format!("m_{c}.xisf"));
             crate::xisf::write_image(&p, &img, &Header::default(), None).unwrap();
-            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, starless: None, noise: 0.0 });
+            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.0 });
         }
         let t = Target { object: "Test".into(), masters };
         let p = prepare(&t, &GradientSettings::default(), &stars::StarSettings { mode: stars::StarMode::Keep, ..Default::default() }, true, &AtomicBool::new(false)).unwrap();

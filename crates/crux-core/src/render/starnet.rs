@@ -136,7 +136,7 @@ mod tests {
         }
         let master = dir.join("m.xisf");
         crate::xisf::write_image(&master, &Image::from_data(w, h, data), &Header::default(), None).unwrap();
-        let t = Target { object: "Test".into(), masters: vec![super::super::Master { channel: "H".into(), filter: "H".into(), path: master, frames: 3, exposure: 900.0, starless: None, noise: 0.0 }] };
+        let t = Target { object: "Test".into(), masters: vec![super::super::Master { channel: "H".into(), filter: "H".into(), path: master, frames: 3, exposure: 900.0, original: None, starless: None, noise: 0.0 }] };
         let a = apply(&t, &dir, &|_, _, _| {}, &AtomicBool::new(false)).unwrap();
         let f = a.masters[0].starless.clone().unwrap();
         let made = std::fs::metadata(&f).unwrap().modified().unwrap();
