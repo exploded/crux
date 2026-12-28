@@ -857,6 +857,10 @@ fn library(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
         for x in l.sets.iter().filter(|x| !local_ids.contains(&x.id)) {
             let f = x.filter.to_uppercase();
             let home = x.home.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            // The consensus too, as crux's own choice does.
+            let cons = s.triage.cal.library_consensus.get(&x.id).filter(|c| c.grade != Grade::Good);
+            let grade = cons.map_or(x.grade, |c| x.grade.max(c.grade));
+            let reasons: Vec<String> = x.reasons.iter().cloned().chain(cons.map(|c| c.reason())).collect();
             chips.push(Chip {
                 id: x.id.clone(),
                 filter: f.clone(),
@@ -866,11 +870,11 @@ fn library(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
                     "Library {} · {} frames · {} · {home}{}",
                     x.label(),
                     x.frames,
-                    x.grade.name(),
-                    if x.reasons.is_empty() { String::new() } else { format!("\n{}", x.reasons.join("; ")) }
+                    grade.name(),
+                    if reasons.is_empty() { String::new() } else { format!("\n{}", reasons.join("; ")) }
                 ),
-                grade: x.grade,
-                usable: x.usable(),
+                grade,
+                usable: !x.retired && grade != Grade::Reject,
                 drag: DragFlat { filter: f, library_id: Some(x.id.clone()), group: None, night: x.night, label: format!("library {}", x.label()) },
             });
         }

@@ -25,6 +25,8 @@ pub struct LibView {
     /// The folder is one of the library folders (`[library] search`).
     pub configured: bool,
     pub library: Option<crux_core::library::Library>,
+    /// Flat sets in it that can be chosen (`Library::usable_count`).
+    pub usable: usize,
     /// Target folder key (`Unit::folder_for`) → its picture (crux's image,
     /// else a JPG/PNG in it).
     pub images: HashMap<String, PathBuf>,
@@ -114,23 +116,32 @@ pub fn show(ui: &mut egui::Ui, a: &mut UiState) {
         .map(|n| (String::new(), n.clone()))
         .chain(lt.targets.iter().flat_map(|t| t.notes.iter().map(move |n| (t.name.clone(), n.clone()))))
         .collect();
-    let units_cal: Vec<(String, String, PathBuf)> = lt
+    let counts = |flats: usize, darks: usize, bias: usize, dark_flats: usize| {
+        let mut what = Vec::new();
+        for (n, one, many) in [(flats, "flat", "flats"), (darks, "dark", "darks"), (bias, "bias", "bias"), (dark_flats, "dark flat", "dark flats")] {
+            if n > 0 {
+                what.push(format!("{n} {}", if n == 1 { one } else { many }));
+            }
+        }
+        what.join(", ")
+    };
+    let units_cal: Vec<(String, String)> = lt.units.iter().filter(|u| u.lights() == 0 && u.calibration() > 0).map(|u| (u.name.clone(), counts(u.flats, u.darks, u.bias, u.dark_flats))).collect();
+    // Calibration frames kept with the lights, as the library has them
+    // (masters counted, reject folders not).
+    let target_cal: Vec<String> = lt
         .units
         .iter()
-        .filter(|u| u.lights() == 0 && u.calibration() > 0)
-        .map(|u| {
-            let mut what = Vec::new();
-            for (n, w) in [(u.flats, "flats"), (u.darks, "darks"), (u.bias, "bias"), (u.dark_flats, "dark flats")] {
-                if n > 0 {
-                    what.push(format!("{n} {w}"));
-                }
-            }
-            (u.name.clone(), what.join(", "), u.path.clone())
+        .filter(|u| u.lights() > 0)
+        .filter_map(|u| {
+            let key = crux_core::paths::key(&u.path);
+            let c = v.library.as_ref()?.folders.iter().find(|c| crux_core::paths::key(&c.folder) == key)?;
+            Some(format!("{} ({})", u.name, counts(c.flats, c.darks, c.bias, c.dark_flats)))
         })
         .collect();
     let configured = v.configured;
     let cfg = v.cfg.clone();
     let library = v.library.clone();
+    let usable = v.usable;
     let history: Vec<crux_core::moves::HistoryEntry> = crux_core::moves::history(&plans_dir(a.lib.cache_override.as_deref()))
         .into_iter()
         .filter(|e| crux_core::paths::key(&e.root) == crux_core::paths::key(&root) && e.finished && e.undone.is_none())
@@ -246,7 +257,6 @@ pub fn show(ui: &mut egui::Ui, a: &mut UiState) {
             w::card(ui, &p, |ui| {
                 w::h2(ui, "Calibration");
                 let sets = library.as_ref().map(|l| l.sets.len()).unwrap_or(0);
-                let usable = library.as_ref().map(|l| l.sets.iter().filter(|s| !s.retired && s.grade != crux_core::grade::Grade::Reject).count()).unwrap_or(0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(if sets > 0 {
@@ -270,13 +280,17 @@ pub fn show(ui: &mut egui::Ui, a: &mut UiState) {
                     egui::CollapsingHeader::new(RichText::new(format!("{cal_units} folder{} with calibration frames only", if cal_units == 1 { "" } else { "s" })).font(semibold(12.5)))
                         .id_salt("lib-cal-folders")
                         .show(ui, |ui| {
-                            for (name, what, _) in &units_cal {
+                            for (name, what) in &units_cal {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(name).font(mono(12.0)));
                                     ui.label(RichText::new(what).font(body(12.0)).color(p.muted));
                                 });
                             }
                         });
+                }
+                if configured && !target_cal.is_empty() {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(format!("Calibration frames in your target folders are used too: {}.", target_cal.join(", "))).font(body(12.0)).color(p.muted)).wrap());
                 }
             });
             if !notes.is_empty() {

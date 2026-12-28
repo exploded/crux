@@ -183,6 +183,10 @@ pub struct CalCheck {
     /// Each flat set's median flat (median 1) and map size, for the library.
     #[serde(skip)]
     pub references: HashMap<usize, (Vec<f32>, usize, usize)>,
+    /// The library's sets against each other, by set id: flat matching
+    /// leaves out the ones this rejects.
+    #[serde(skip)]
+    pub library_consensus: HashMap<String, crate::library::Consensus>,
 }
 
 impl CalCheck {
@@ -337,6 +341,7 @@ pub fn check(
     out.light_offsets = norm.used.iter().map(|(k, n)| format!("{k} ({n} lights)")).collect();
     out.reports = reports.into_values().collect();
     out.references = refs;
+    out.library_consensus = lib_consensus;
     out
 }
 

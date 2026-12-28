@@ -176,6 +176,7 @@ fn open(job: &OpenJob, tx: &Sender<Msg>, ctx: &egui::Context) -> anyhow::Result<
             }
         }
         let library = crux_core::library::Library::load(&cfg.library).ok().flatten();
+        let usable = library.as_ref().map_or(0, |l| l.usable_count(&cfg));
         let pics: Vec<PathBuf> = images.values().cloned().collect();
         let _ = tx.send(Msg::LibraryView(Box::new(crate::libview::LibView {
             root: root.clone(),
@@ -183,6 +184,7 @@ fn open(job: &OpenJob, tx: &Sender<Msg>, ctx: &egui::Context) -> anyhow::Result<
             targets,
             configured,
             library,
+            usable,
             images,
             made,
         })));

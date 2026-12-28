@@ -356,6 +356,13 @@ impl Library {
         diffs.into_iter().filter_map(|(id, v)| consensus_of(&v, cfg).map(|c| (id.to_string(), c))).collect()
     }
 
+    /// Sets that can be chosen for calibration: usable, and not rejected
+    /// by the consensus. Compares every pair of maps, so not per GUI frame.
+    pub fn usable_count(&self, cfg: &Config) -> usize {
+        let cons = self.consensus(&self.pairs(cfg), cfg);
+        self.sets.iter().filter(|s| s.usable() && cons.get(&s.id).is_none_or(|c| c.grade != Grade::Reject)).count()
+    }
+
     /// Sets of one filter that can be combined: every pair in a group is
     /// combinable. Greedy, in night order; groups of two or more.
     pub fn combinable_groups(&self, pairs: &[LibraryPair]) -> Vec<Vec<String>> {
@@ -692,8 +699,7 @@ pub fn refresh(
     lib.save()?;
     rep.cal_folders = cal_folders;
     rep.sets = lib.sets.len();
-    let cons = lib.consensus(&lib.pairs(cfg), cfg);
-    rep.usable = lib.sets.iter().filter(|s| s.usable() && cons.get(&s.id).is_none_or(|c| c.grade != Grade::Reject)).count();
+    rep.usable = lib.usable_count(cfg);
     rep.seconds = t0.elapsed().as_secs_f64();
     Ok(rep)
 }
