@@ -9,7 +9,11 @@
 //!    16 px segments comparing a 3 px core band with side bands 5–6 px out.
 //!    A real trail lights up a long stretch of segments; elongated stars,
 //!    diffraction spikes and nebula filaments don't.
-//! 5. Regular lit/unlit alternation along a trail = aircraft (blinking lights).
+//!    A line that fails is tried again with wider bands: something low (a
+//!    plane) is out of focus, a ring smeared into a band 25 px wide with
+//!    bright edges, and the narrow side bands would sit on the band itself.
+//! 5. Regular lit/unlit alternation along a trail (blinking lights), or a trail
+//!    out of focus = aircraft.
 
 use crate::stats::median_sigma_mut;
 use serde::{Deserialize, Serialize};
@@ -247,6 +251,38 @@ fn refine(cands: &[(u16, u16)], rho: f32, theta: f32, band: f32) -> Option<(f32,
     Some((r, th))
 }
 
+/// Where to look across a line, binned px from its centre.
+struct Band {
+    /// The core is every offset from −core to +core.
+    core: i32,
+    /// Side offsets, the same on both sides.
+    side: std::ops::RangeInclusive<i32>,
+    /// Candidates this close to the line refine it, in two passes.
+    refine: [f32; 2],
+    /// Shortest lit length as a multiple of `min_length`, and least coverage.
+    length: f32,
+    coverage: f32,
+    /// A second line this close to a trail is the same trail.
+    reach: f32,
+}
+
+impl Band {
+    /// Too wide for a satellite, which is as sharp as the stars: the blur is
+    /// the aperture over the distance, so 17″ through a 12″ telescope is
+    /// under 4 km away.
+    fn wide(&self) -> bool {
+        self.core > 1
+    }
+}
+
+/// The wider bands ask for more, because broad nebula filaments are far
+/// commoner than broad trails.
+const BANDS: [Band; 3] = [
+    Band { core: 1, side: 5..=6, refine: [3.0, 2.0], length: 1.0, coverage: 0.25, reach: 12.0 },
+    Band { core: 2, side: 8..=10, refine: [6.0, 5.0], length: 1.5, coverage: 0.6, reach: 16.0 },
+    Band { core: 5, side: 13..=16, refine: [12.0, 9.0], length: 1.5, coverage: 0.6, reach: 24.0 },
+];
+
 struct Verified {
     rho: f32,
     theta: f32,
@@ -258,7 +294,7 @@ struct Verified {
     brightness: f32,
 }
 
-fn verify(b: &Binned, rho: f32, theta: f32, p: &TrailParams) -> Option<Verified> {
+fn verify(b: &Binned, rho: f32, theta: f32, band: &Band, p: &TrailParams) -> Option<Verified> {
     let (lo, hi_w, hi_h) = (3.0, b.w as f32 - 4.0, b.h as f32 - 4.0);
     let (t0, t1) = chord(rho, theta, lo, hi_w, hi_h)?;
     let (c, s) = (theta.cos(), theta.sin());
@@ -274,13 +310,15 @@ fn verify(b: &Binned, rho: f32, theta: f32, p: &TrailParams) -> Option<Verified>
     while t <= t1 {
         let (x, y) = (px + t * dx, py + t * dy);
         let mut any_mask = false;
-        for o in [-1.0f32, 0.0, 1.0] {
+        for o in -band.core..=band.core {
+            let o = o as f32;
             if let Some((v, m)) = b.get(x + o * c, y + o * s) {
                 any_mask |= m;
                 core.push(v);
             }
         }
-        for o in [-6.0f32, -5.0, 5.0, 6.0] {
+        for o in band.side.clone().flat_map(|o| [-o, o]) {
+            let o = o as f32;
             if let Some((v, m)) = b.get(x + o * c, y + o * s) {
                 if !m {
                     if o < 0.0 { left.push(v) } else { right.push(v) }
@@ -504,46 +542,52 @@ pub fn detect(resid: &[f32], w: usize, h: usize, adu_scale: f32, p: &TrailParams
     }
 
     lap("peaks");
-    let mut trails: Vec<(Verified, f32)> = Vec::new();
+    let debug = std::env::var_os("CRUX_DEBUG_TRAILS").is_some();
+    let mut trails: Vec<(Verified, f32, &Band)> = Vec::new();
     for (score, k, ri) in picked {
         // From 4× to 2× coordinates: x2 = 2·x4 + 0.5.
-        let mut theta = (k as f32 * step).to_radians();
-        let mut rho = 2.0 * (ri as f32 - diag as f32) + 0.5 * (theta.cos() + theta.sin());
-        for band in [3.0, 2.0] {
-            if let Some((r, t)) = refine(&cands, rho, theta, band) {
-                rho = r;
-                theta = t;
+        let theta0 = (k as f32 * step).to_radians();
+        let rho0 = 2.0 * (ri as f32 - diag as f32) + 0.5 * (theta0.cos() + theta0.sin());
+        let mut found = None;
+        for band in &BANDS {
+            let (mut rho, mut theta) = (rho0, theta0);
+            for within in band.refine {
+                if let Some((r, t)) = refine(&cands, rho, theta, within) {
+                    rho = r;
+                    theta = t;
+                }
+            }
+            let vf = verify(&b, rho, theta, band, p);
+            if debug {
+                eprintln!(
+                    "trail candidate: score {score:.1} core ±{} θ {:.2}° ρ {rho:.1} → {}",
+                    band.core,
+                    theta.to_degrees(),
+                    match &vf {
+                        Some(v) => format!("lit {} cov {:.2} trans {} bright {:.2}σ", v.lit, v.coverage, v.transitions, v.brightness / b.sigma),
+                        None => "no lit segments".into(),
+                    }
+                );
+            }
+            found = vf.filter(|v| (v.lit * p.seg * p.bin) as f32 >= p.min_length * band.length && v.coverage >= band.coverage).map(|v| (v, band));
+            if found.is_some() {
+                break;
             }
         }
-        let vf = verify(&b, rho, theta, p);
-        if std::env::var_os("CRUX_DEBUG_TRAILS").is_some() {
-            eprintln!(
-                "trail candidate: score {score:.1} θ {:.2}° ρ {rho:.1} → {}",
-                theta.to_degrees(),
-                match &vf {
-                    Some(v) => format!("lit {} cov {:.2} trans {} bright {:.2}σ", v.lit, v.coverage, v.transitions, v.brightness / b.sigma),
-                    None => "no lit segments".into(),
-                }
-            );
-        }
-        let Some(vf) = vf else { continue };
-        let lit_len = (vf.lit * p.seg * p.bin) as f32;
-        if lit_len < p.min_length || vf.coverage < 0.25 {
-            continue;
-        }
+        let Some((vf, band)) = found else { continue };
         // Same line found twice, a near-parallel line lit where it grazes a
         // trail, or a plane's paired wing lights: close in angle and close at
         // the new line's lit midpoint.
         let tm = 0.5 * (vf.t_first + vf.t_last);
         let (mx, my) = (vf.rho * vf.theta.cos() - tm * vf.theta.sin(), vf.rho * vf.theta.sin() + tm * vf.theta.cos());
-        let dup = trails.iter().any(|(t, _)| {
+        let dup = trails.iter().any(|(t, _, r)| {
             let mut da = (t.theta - vf.theta).abs();
             da = da.min(std::f32::consts::PI - da);
             let dist = (mx * t.theta.cos() + my * t.theta.sin() - t.rho).abs();
-            da < 3f32.to_radians() && dist < 12.0
+            da < 3f32.to_radians() && dist < band.reach.max(r.reach)
         });
         if !dup {
-            trails.push((vf, score));
+            trails.push((vf, score, band));
         }
         if trails.len() >= p.max_trails {
             break;
@@ -553,7 +597,7 @@ pub fn detect(resid: &[f32], w: usize, h: usize, adu_scale: f32, p: &TrailParams
     lap("verify");
     trails
         .into_iter()
-        .map(|(vf, score)| {
+        .map(|(vf, score, band)| {
             let (c, s) = (vf.theta.cos(), vf.theta.sin());
             let (px, py) = (vf.rho * c, vf.rho * s);
             let (dx, dy) = (-s, c);
@@ -566,7 +610,7 @@ pub fn detect(resid: &[f32], w: usize, h: usize, adu_scale: f32, p: &TrailParams
             // two faint parallel satellites at 16 ADU).
             let dashed = vf.transitions >= 6 && vf.coverage < 0.8 && vf.brightness >= 3.0 * p.lit_sigma * b.sigma;
             Trail {
-                kind: if dashed { TrailKind::Aircraft } else { TrailKind::Satellite },
+                kind: if dashed || band.wide() { TrailKind::Aircraft } else { TrailKind::Satellite },
                 angle: dy.atan2(dx).to_degrees().rem_euclid(180.0),
                 x0,
                 y0,
@@ -668,6 +712,31 @@ mod tests {
         let mut angles: Vec<f32> = t.iter().map(|x| x.angle).collect();
         angles.sort_by(|a, b| a.total_cmp(b));
         assert!((angles[0] - 95.0).abs() < 1.0 && (angles[1] - 168.0).abs() < 1.0, "{angles:?}");
+    }
+
+    /// Something low and out of focus: a ring smeared along the line, so two
+    /// bright edges with a dimmer middle, 25 px across (M 42 panel 5, OIII,
+    /// 25 Jan 21:59).
+    #[test]
+    fn finds_a_wide_out_of_focus_trail() {
+        for peak in [120.0, 25.0] {
+            let blank = Params { n_stars: 0, sky_adu: 0.0, pedestal_adu: 0.0, noise_adu: 0.0, ..base() };
+            let (mut img, _) = render(&base());
+            for off in [-7.0, 7.0] {
+                let (extra, _) = render(&Params { trail: Some((0.0, 200.0 + off, 28.0, peak, 11.0)), ..blank.clone() });
+                for (a, b) in img.data.iter_mut().zip(&extra.data) {
+                    *a += b;
+                }
+            }
+            let bg = Background::estimate(&img, 64);
+            let mut r = Vec::new();
+            bg.subtract(&img, &mut r);
+            let t = detect(&r, img.width, img.height, img.adu_scale, &TrailParams { min_length: 400.0, ..Default::default() });
+            assert_eq!(t.len(), 1, "{peak}: {t:?}");
+            assert!((t[0].angle - 28.0).abs() < 1.0 && t[0].length > 1000.0, "{t:?}");
+            assert!(t[0].brightness_adu > 0.5 * peak as f32, "{t:?}");
+            assert_eq!(t[0].kind, TrailKind::Aircraft, "{t:?}");
+        }
     }
 
     #[test]

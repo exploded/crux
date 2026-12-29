@@ -10,7 +10,7 @@ use crate::stats::median;
 use serde::{Deserialize, Serialize};
 
 /// Bump when metrics change meaning; cached results are recomputed.
-pub const ANALYSIS_VERSION: u32 = 13;
+pub const ANALYSIS_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Region {
