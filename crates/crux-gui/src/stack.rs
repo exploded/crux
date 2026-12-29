@@ -387,7 +387,7 @@ fn plan_key(s: &Session, st: &Settings) -> String {
 }
 
 /// Recompute the plan when grades, decisions or settings change.
-fn refresh_plan(a: &mut UiState, s: &Session) {
+fn refresh_plan(a: &mut UiState, s: &mut Session) {
     let st = a.stack.settings.get_or_insert_with(|| Settings::from_config(&s.cfg)).clone();
     // Fingerprints arrive later and can supply darks from other folders.
     let k = format!("{}|{}", plan_key(s, &st), a.cal.fp.is_some());
@@ -397,7 +397,7 @@ fn refresh_plan(a: &mut UiState, s: &Session) {
     a.stack.plan_key = k;
     let tp = std::time::Instant::now();
     let cat = crux_core::catalog::Catalog::find();
-    let planned = job::plan(&s.triage, &s.root, Some(&s.decisions), &st, cat.as_ref(), a.cal.fp.as_ref());
+    let planned = s.stack_plan(&st, cat.as_ref(), a.cal.fp.as_ref());
     if std::env::var_os("CRUX_TIMING").is_some() {
         eprintln!("stack: plan in {:.2} s", tp.elapsed().as_secs_f64());
     }
@@ -874,6 +874,22 @@ fn and_list(v: &[&str]) -> String {
     }
 }
 
+/// Why lights failed: the commonest reason, and what to do about a file that
+/// has gone (a flat folder removed since the calibration library was read).
+fn why_failed<'a>(errors: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut by: std::collections::BTreeMap<&str, usize> = Default::default();
+    for e in errors {
+        *by.entry(e).or_default() += 1;
+    }
+    let (e, n) = by.iter().max_by_key(|(_, n)| **n)?;
+    let mut t = if by.len() == 1 { format!("Why: {e}") } else { format!("Why, for {n} of them: {e}") };
+    // Windows: 2 = no such file, 3 = no such folder; Unix: 2.
+    if e.contains("(os error 2)") || (cfg!(windows) && e.contains("(os error 3)")) {
+        t.push_str(". That file has moved or gone since crux last looked. Click Refresh calibration library on Home, then run the steps again.");
+    }
+    Some(t)
+}
+
 fn header(ui: &mut Ui, a: &mut UiState, s: &Session, p: &Pal) {
     let full = ui.available_width();
     ui.horizontal(|ui| {
@@ -935,6 +951,9 @@ fn header(ui: &mut Ui, a: &mut UiState, s: &Session, p: &Pal) {
             }
             let warn = r.failed > 0 || mosaic.is_some() || mosaic_failed;
             ui.label(RichText::new(t).color(if warn { p.warn } else { p.good }));
+            if let Some(why) = why_failed(a.stack.results.values().filter_map(|r| r.error.as_deref())) {
+                ui.add(egui::Label::new(RichText::new(why).color(p.warn)).wrap());
+            }
         }
         Some(Err(e)) => {
             ui.label(RichText::new(format!("Processing stopped: {e}")).color(p.rej));
@@ -1684,4 +1703,18 @@ fn frame_table(ui: &mut Ui, a: &mut UiState, s: &Session, p: &Pal) {
         }
     }
     let _ = s;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::why_failed;
+
+    #[test]
+    fn says_why_lights_failed() {
+        assert_eq!(why_failed(std::iter::empty()), None);
+        let gone = "read flat.fits: The system cannot find the file specified. (os error 2)";
+        let t = why_failed([gone, gone, "singular registration"].into_iter()).unwrap();
+        assert!(t.starts_with("Why, for 2 of them: read flat.fits") && t.contains("Refresh calibration library"), "{t}");
+        assert_eq!(why_failed(["singular registration"].into_iter()).unwrap(), "Why: singular registration");
+    }
 }

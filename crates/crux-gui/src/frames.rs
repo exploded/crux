@@ -40,6 +40,25 @@ pub fn visible(s: &Session, fu: &FramesUi) -> Vec<usize> {
     v
 }
 
+/// Pin a grade on the selected frame and move on to the next one. The next
+/// one is taken from the order on screen: with Worst first, a rejected frame
+/// jumps to the top, and whatever then follows it there isn't what came next.
+pub fn mark(s: &mut Session, fu: &mut FramesUi, g: Grade) -> Option<String> {
+    let sel = fu.sel?;
+    let next = after(&visible(s, fu), sel);
+    s.set_override(&[sel], Some(g));
+    if let Some(n) = next {
+        fu.select(n);
+    }
+    Some(format!("{} {}", s.lights[sel].hhmm(), if g == Grade::Reject { "marked reject" } else { "marked keep" }))
+}
+
+/// The entry after `sel` in the order shown.
+fn after(list: &[usize], sel: usize) -> Option<usize> {
+    let i = list.iter().position(|&x| x == sel)?;
+    list.get(i + 1).copied()
+}
+
 pub fn show(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
     let p = a.pal;
     ui.horizontal(|ui| {
@@ -493,13 +512,16 @@ fn inspector(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
         }
     });
     if let Some(gr) = act {
-        s.set_override(&[i], gr);
         let msg = match gr {
-            Some(Grade::Reject) => format!("{} marked reject", l.hhmm()),
-            Some(_) => format!("{} marked keep", l.hhmm()),
-            None => "Back to crux's grade".into(),
+            Some(g) => mark(s, &mut a.fu, g),
+            None => {
+                s.set_override(&[i], None);
+                Some("Back to crux's grade".into())
+            }
         };
-        a.toast(ui.ctx(), msg, true);
+        if let Some(m) = msg {
+            a.toast(ui.ctx(), m, true);
+        }
     }
 }
 
@@ -715,5 +737,17 @@ fn well(ui: &mut egui::Ui, a: &mut UiState, s: &Session, i: usize) {
     pa.galley(nr.left_top() + Vec2::new(6.0, 2.0), ng, Color32::WHITE);
     if a.fu.view.scale.is_some() {
         ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else if resp.hovered() { egui::CursorIcon::Grab } else { egui::CursorIcon::Default });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::after;
+
+    #[test]
+    fn the_next_card_is_the_one_that_followed() {
+        assert_eq!(after(&[7, 3, 9], 3), Some(9));
+        assert_eq!(after(&[7, 3, 9], 9), None);
+        assert_eq!(after(&[7, 3, 9], 5), None);
     }
 }

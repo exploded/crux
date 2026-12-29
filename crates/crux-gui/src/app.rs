@@ -97,6 +97,14 @@ impl FramesUi {
         self.field = None;
         self.filter = None;
     }
+    /// Select a frame, scroll to it, and leave the reference if it's showing.
+    pub fn select(&mut self, i: usize) {
+        self.sel = Some(i);
+        self.scroll_to_sel = true;
+        if self.mode == viewer::Mode::Reference {
+            self.mode = viewer::Mode::Frame;
+        }
+    }
 }
 
 pub struct Toast {
@@ -629,11 +637,7 @@ impl App {
         let step = |fu: &mut FramesUi, d: isize| {
             let j = pos.map(|p| p as isize + d).unwrap_or(0);
             if j >= 0 && (j as usize) < list.len() {
-                fu.sel = Some(list[j as usize]);
-                fu.scroll_to_sel = true;
-                if fu.mode == viewer::Mode::Reference {
-                    fu.mode = viewer::Mode::Frame;
-                }
+                fu.select(list[j as usize]);
             }
         };
         if pressed(Key::J) || pressed(Key::ArrowRight) {
@@ -641,11 +645,8 @@ impl App {
         } else if pressed(Key::K) || pressed(Key::ArrowLeft) {
             step(fu, -1);
         } else if pressed(Key::A) || pressed(Key::R) {
-            if let Some(sel) = fu.sel {
-                let g = if pressed(Key::A) { Grade::Good } else { Grade::Reject };
-                s.set_override(&[sel], Some(g));
-                let msg = format!("{} {}", s.lights[sel].hhmm(), if g == Grade::Reject { "marked reject" } else { "marked keep" });
-                step(fu, 1);
+            let g = if pressed(Key::A) { Grade::Good } else { Grade::Reject };
+            if let Some(msg) = frames::mark(s, fu, g) {
                 self.ui.toast(ctx, msg, true);
             }
         } else if pressed(Key::Space) {

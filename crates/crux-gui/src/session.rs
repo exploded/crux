@@ -8,6 +8,7 @@ use crux_core::config::Config;
 use crux_core::decisions::{self, Decisions};
 use crux_core::grade::{grade_lights_with, Check, Flag, FrameReport, Grade};
 use crux_core::pipeline::Triage;
+use crux_core::process::job;
 use crux_core::transparency::{Affine, FrameTransparency};
 use crux_core::{FrameType, Role};
 use std::collections::{BTreeMap, HashMap};
@@ -515,11 +516,23 @@ impl Session {
         if let Some(l) = layout {
             cfg.layout = l.clone();
         }
+        let opts = self.plan_options(organise);
+        self.with_live_reports(|s| crux_core::plan::build(&s.triage, &cfg, &opts, s.cache_dir.as_deref()))
+    }
+
+    /// The processing plan with the current limits and your pins, as the CLI
+    /// makes it. `triage.reports` alone holds crux's grades from when the
+    /// folder was opened, so planning from it stacked frames you'd rejected.
+    pub fn stack_plan(&mut self, settings: &job::Settings, catalog: Option<&crux_core::catalog::Catalog>, fp: Option<&crux_core::fingerprint::Fingerprints>) -> anyhow::Result<job::Plan> {
+        self.with_live_reports(|s| job::plan(&s.triage, &s.root, Some(&s.decisions), settings, catalog, fp))
+    }
+
+    fn with_live_reports<T>(&mut self, f: impl FnOnce(&Session) -> T) -> T {
         let reports = self.live_triage_reports();
         let saved = std::mem::replace(&mut self.triage.reports, reports);
-        let p = crux_core::plan::build(&self.triage, &cfg, &self.plan_options(organise), self.cache_dir.as_deref());
+        let r = f(self);
         self.triage.reports = saved;
-        p
+        r
     }
 
     /// Reports with the current limits and your pins applied.
@@ -684,5 +697,64 @@ impl Session {
         }
         items.retain(|i| !self.decisions.dismissed.contains(&i.id));
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crux_core::cache::Cache;
+    use crux_core::synth::{render, Params};
+
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// Rejecting a frame, or tightening a reject limit, on Frames must leave
+    /// it out of the stack. It didn't: a frame with a satellite trail was
+    /// rejected and stacked anyway.
+    #[test]
+    fn the_stack_leaves_out_what_you_reject() {
+        let tmp = Tmp(std::env::temp_dir().join(format!("crux-stack-pins-{}", std::process::id())));
+        let data = tmp.0.join("data");
+        std::fs::create_dir_all(data.join("LIGHT")).unwrap();
+        // Never the real library or workspace.
+        let mut cfg = Config::default();
+        cfg.library.use_folder(&tmp.0.join("library"));
+        cfg.library.search = vec![data.clone()];
+        cfg.process.workspace = tmp.0.join("work");
+        for k in 0..4u64 {
+            let (img, _) = render(&Params { width: 900, height: 700, n_stars: 300, noise_seed: 50 + k, ..Default::default() });
+            let mut h = crux_core::header::Header::default();
+            let loc = format!("2026-01-24T22:0{k}:00");
+            for (key, v) in [("IMAGETYP", "LIGHT"), ("OBJECT", "M 42"), ("FILTER", "O"), ("EXPTIME", "300.0"), ("XBINNING", "1"), ("DATE-LOC", loc.as_str())] {
+                h.push(key, v, "");
+            }
+            crux_core::fits::write_image(&data.join(format!("LIGHT/2026-01-24_22-0{k}-00_O_300.00s_000{k}.fits")), &img, 16, &h).unwrap();
+        }
+        let triage = crux_core::pipeline::run(&data, &cfg, &mut Cache::disabled(), true, &|_, _, _| {});
+        let mut s = Session::new(data, Some(tmp.0.join("cache")), cfg.clone(), triage, HashMap::new(), HashMap::new(), Timings::default());
+        let st = job::Settings::from_config(&cfg);
+        let planned = |s: &mut Session| -> Vec<PathBuf> {
+            s.stack_plan(&st, None, None).unwrap().fields.iter().flat_map(|f| f.lights.iter().map(|l| l.path.clone())).collect()
+        };
+        let all = planned(&mut s);
+        assert_eq!(all.len(), 4);
+
+        let bad = s.by_path(&all[1]).unwrap();
+        s.set_override(&[bad], Some(Grade::Reject));
+        let left = planned(&mut s);
+        assert!(left.len() == 3 && !left.contains(&all[1]), "{left:?}");
+        s.undo_last();
+        assert_eq!(planned(&mut s).len(), 4);
+
+        // A grade from the sliders counts too, and Keep overrules it.
+        s.lights[bad].auto = Grade::Reject;
+        assert_eq!(planned(&mut s).len(), 3);
+        s.set_override(&[bad], Some(Grade::Good));
+        assert_eq!(planned(&mut s).len(), 4);
     }
 }
