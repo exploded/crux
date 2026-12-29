@@ -69,6 +69,10 @@ pub struct Brush {
 
 pub struct FramesUi {
     pub night: Option<NaiveDate>,
+    /// Only this field (the light's OBJECT, e.g. one mosaic panel).
+    pub field: Option<String>,
+    /// Only this filter.
+    pub filter: Option<String>,
     pub show: Show,
     pub sort: Sort,
     pub metric: Metric,
@@ -81,6 +85,18 @@ pub struct FramesUi {
     pub scroll_to_sel: bool,
     pub dragging_limit: bool,
     pub brush_from: Option<f32>,
+}
+
+impl FramesUi {
+    /// Whether a light passes the Panel and Filter choices.
+    pub fn passes(&self, l: &crate::session::Light) -> bool {
+        self.field.as_ref().is_none_or(|f| *f == l.obj) && self.filter.as_ref().is_none_or(|f| *f == l.filter)
+    }
+    /// Show every panel and filter (before jumping to a given frame or list).
+    pub fn clear_filters(&mut self) {
+        self.field = None;
+        self.filter = None;
+    }
 }
 
 pub struct Toast {
@@ -250,6 +266,8 @@ impl App {
                 view: View::Home,
                 fu: FramesUi {
                     night: None,
+                    field: None,
+                    filter: None,
                     show: Show::All,
                     sort: Sort::Time,
                     metric: Metric::T,
@@ -366,6 +384,7 @@ impl App {
         self.ui.fu.sel = None;
         self.ui.fu.brush = None;
         self.ui.fu.night = None;
+        self.ui.fu.clear_filters();
         self.ui.loading = Some(dir.clone());
         self.ui.started = ctx.input(|i| i.time);
         self.drop_resident();
@@ -755,6 +774,15 @@ impl App {
                 self.ui.fresh.harness_go = has("fresh-go");
             }
             self.ui.fu.grid = has("grid");
+            // Frames: panel:<number or part of the object>, filter:<name>.
+            for x in o.split(',') {
+                if let Some(v) = x.strip_prefix("panel:") {
+                    self.ui.fu.field = s.lights.iter().find(|l| l.panel.map_or(l.obj.contains(v), |n| n.to_string() == v)).map(|l| l.obj.clone());
+                }
+                if let Some(v) = x.strip_prefix("filter:") {
+                    self.ui.fu.filter = Some(v.to_string());
+                }
+            }
             if has("blink") {
                 self.ui.fu.mode = viewer::Mode::Reference;
             }

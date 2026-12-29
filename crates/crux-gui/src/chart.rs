@@ -78,7 +78,7 @@ fn timeline(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session, night: NaiveDat
     let (pl, pr, pt, pb) = (42.0, 38.0, 14.0, 26.0);
     let plot = Rect::from_min_max(rect.min + Vec2::new(pl, pt), rect.max - Vec2::new(pr, pb));
     let hx = |h: f32| plot.left() + plot.width() * h / 12.0;
-    let ids: Vec<usize> = (0..s.lights.len()).filter(|&i| s.lights[i].night == night).collect();
+    let ids: Vec<usize> = (0..s.lights.len()).filter(|&i| s.lights[i].night == night && a.fu.passes(&s.lights[i])).collect();
     let val = |i: usize| -> Option<f64> {
         let l = &s.lights[i];
         match a.fu.metric {

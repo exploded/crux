@@ -263,6 +263,7 @@ fn last_night(ui: &mut egui::Ui, a: &mut UiState, s: &Session) {
             if v == View::Frames {
                 a.fu.night = Some(last);
                 a.fu.show = Show::Flagged;
+                a.fu.clear_filters();
                 a.fu.sel = None;
             }
             a.view = v;

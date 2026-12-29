@@ -94,6 +94,7 @@ pub fn show(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
             a.fu.sel = Some(li);
             a.fu.night = Some(s.lights[li].night);
             a.fu.show = Show::All;
+            a.fu.clear_filters();
             a.fu.scroll_to_sel = true;
             a.view = View::Frames;
         }
@@ -108,6 +109,7 @@ pub fn show(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
                 Act::ReviewDisagree | Act::ReviewBorder => {
                     a.fu.show = if act == Act::ReviewDisagree { Show::Disagree } else { Show::Border };
                     a.fu.sort = Sort::Time;
+                    a.fu.clear_filters();
                     a.fu.sel = None;
                     a.view = View::Frames;
                 }

@@ -1,5 +1,5 @@
-//! Frames (replaces Blink): night chips, live reject limits, the night
-//! timeline, a contact sheet worst-first or by panel, and the inspector with
+//! Frames (replaces Blink): night, panel and filter chips, live reject limits,
+//! the night timeline, a contact sheet worst-first or by panel, and the inspector with
 //! the full-resolution viewer.
 
 use crate::app::{FramesUi, Show, Sort, UiState};
@@ -12,7 +12,7 @@ use crux_core::grade::Grade;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2};
 use eframe::egui_wgpu;
 
-/// Lights shown with the current night, filter and sort.
+/// Lights shown with the current night, panel, filter, choice and sort.
 pub fn visible(s: &Session, fu: &FramesUi) -> Vec<usize> {
     let n = s.lights.len();
     let mut v: Vec<usize> = match fu.show {
@@ -20,6 +20,7 @@ pub fn visible(s: &Session, fu: &FramesUi) -> Vec<usize> {
         Show::Border => (0..n).filter(|&i| s.borderline(i)).collect(),
         _ => (0..n).filter(|&i| fu.night.is_none_or(|nn| s.lights[i].night == nn)).collect(),
     };
+    v.retain(|&i| fu.passes(&s.lights[i]));
     match fu.show {
         Show::Flagged => v.retain(|&i| s.grade(i) != Grade::Good),
         Show::Mine => v.retain(|&i| s.pinned(i).is_some()),
@@ -30,10 +31,10 @@ pub fn visible(s: &Session, fu: &FramesUi) -> Vec<usize> {
             s.grade(b).cmp(&s.grade(a)).then(s.lights[a].t.unwrap_or(1.0).total_cmp(&s.lights[b].t.unwrap_or(1.0)))
         });
     } else if fu.show == Show::All || fu.show == Show::Flagged || fu.show == Show::Mine {
-        // By night, then panel, then time (contact-sheet groups).
+        // By night, then panel, then filter, then time (contact-sheet groups).
         v.sort_by(|&a, &b| {
             let (x, y) = (&s.lights[a], &s.lights[b]);
-            x.night.cmp(&y.night).then(x.obj.cmp(&y.obj)).then(x.time.cmp(&y.time))
+            x.night.cmp(&y.night).then(x.panel.cmp(&y.panel)).then(x.obj.cmp(&y.obj)).then(x.filter.cmp(&y.filter)).then(x.time.cmp(&y.time))
         });
     }
     v
@@ -110,7 +111,7 @@ fn left(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session, list: &[usize]) {
             }
         }
         for &n in &s.nights.clone() {
-            let count = s.lights.iter().filter(|l| l.night == n).count();
+            let count = s.lights.iter().filter(|l| l.night == n && a.fu.passes(l)).count();
             let on = a.fu.night == Some(n) && !matches!(a.fu.show, Show::Disagree | Show::Border);
             if w::chip(ui, &p, &d_short(n), Some(count), on).clicked() {
                 a.fu.night = Some(n);
@@ -121,6 +122,8 @@ fn left(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session, list: &[usize]) {
             }
         }
     });
+    field_chips(ui, a, s);
+    filter_chips(ui, a, s);
     ui.add_space(6.0);
     w::wrap_row(ui, |ui| {
         let mut opts = vec![(Show::All, "All"), (Show::Flagged, "Flagged"), (Show::Mine, "Changed by me")];
@@ -144,6 +147,76 @@ fn left(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session, list: &[usize]) {
     w::card(ui, &p, |ui| chart::timeline_card(ui, a, s));
     ui.add_space(14.0);
     sheet(ui, a, s, list);
+}
+
+/// One row of chips: a label, "All", then the choices with their counts.
+/// Returns the new choice; clicking the chosen one again clears it.
+fn choice_row(ui: &mut egui::Ui, a: &UiState, label: &str, items: &[(String, String, usize)], cur: &Option<String>) -> Option<Option<String>> {
+    let p = a.pal;
+    let mut out = None;
+    ui.add_space(6.0);
+    w::wrap_row(ui, |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(40.0, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(40.0);
+            ui.label(RichText::new(label).font(body(12.5)).color(p.muted));
+        });
+        if w::chip(ui, &p, "All", None, cur.is_none()).clicked() {
+            out = Some(None);
+        }
+        for (key, name, n) in items {
+            let on = cur.as_ref() == Some(key);
+            if w::chip(ui, &p, name, Some(*n), on).clicked() {
+                out = Some((!on).then(|| key.clone()));
+            }
+        }
+    });
+    out
+}
+
+/// Panel chips (object names when the lights aren't one mosaic's panels),
+/// counting the frames of the chosen night and filter.
+fn field_chips(ui: &mut egui::Ui, a: &mut UiState, s: &Session) {
+    let mut fields: Vec<(Option<u32>, String)> = s.lights.iter().map(|l| (l.panel, l.obj.clone())).collect();
+    fields.sort();
+    fields.dedup();
+    if fields.len() < 2 {
+        return;
+    }
+    let mosaic = s.lights.iter().all(|l| l.panel.is_some() && l.target == s.lights[0].target);
+    let items: Vec<(String, String, usize)> = fields
+        .into_iter()
+        .map(|(panel, obj)| {
+            let n = s.lights.iter().filter(|l| l.obj == obj && a.fu.night.is_none_or(|x| x == l.night) && a.fu.filter.as_ref().is_none_or(|f| *f == l.filter)).count();
+            let name = panel.filter(|_| mosaic).map(|x| x.to_string()).unwrap_or_else(|| obj.clone());
+            (obj, name, n)
+        })
+        .collect();
+    if let Some(c) = choice_row(ui, a, if mosaic { "Panel" } else { "Object" }, &items, &a.fu.field) {
+        a.fu.field = c;
+        a.fu.brush = None;
+    }
+}
+
+/// Filter chips, counting the frames of the chosen night and panel.
+fn filter_chips(ui: &mut egui::Ui, a: &mut UiState, s: &Session) {
+    let mut filters: Vec<String> = s.lights.iter().map(|l| l.filter.clone()).collect();
+    filters.sort();
+    filters.dedup();
+    if filters.len() < 2 {
+        return;
+    }
+    let items: Vec<(String, String, usize)> = filters
+        .into_iter()
+        .map(|f| {
+            let n = s.lights.iter().filter(|l| l.filter == f && a.fu.night.is_none_or(|x| x == l.night) && a.fu.field.as_ref().is_none_or(|x| *x == l.obj)).count();
+            let name = if f.is_empty() { "None".to_string() } else { f.clone() };
+            (f, name, n)
+        })
+        .collect();
+    if let Some(c) = choice_row(ui, a, "Filter", &items, &a.fu.filter) {
+        a.fu.filter = c;
+        a.fu.brush = None;
+    }
 }
 
 fn limits_card(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
@@ -206,7 +279,7 @@ fn limits_card(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
         ui.painter().rect_filled(r, CornerRadius::ZERO, p.line);
         ui.add_space(8.0);
-        let scope: Vec<usize> = (0..s.lights.len()).filter(|&i| a.fu.night.is_none_or(|n| s.lights[i].night == n)).collect();
+        let scope: Vec<usize> = (0..s.lights.len()).filter(|&i| a.fu.night.is_none_or(|n| s.lights[i].night == n) && a.fu.passes(&s.lights[i])).collect();
         let rej: Vec<usize> = scope.iter().copied().filter(|&i| s.grade(i) == Grade::Reject).collect();
         let sec_r: f64 = rej.iter().map(|&i| s.lights[i].exp).sum();
         let sec_t: f64 = scope.iter().map(|&i| s.lights[i].exp).sum();
@@ -235,12 +308,12 @@ fn limits_card(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session) {
 fn sheet(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session, list: &[usize]) {
     let p = a.pal;
     let flat = a.fu.sort == Sort::Worst || matches!(a.fu.show, Show::Disagree | Show::Border);
-    let mut groups: Vec<(Option<(chrono::NaiveDate, String)>, Vec<usize>)> = Vec::new();
+    let mut groups: Vec<(Option<(chrono::NaiveDate, String, String)>, Vec<usize>)> = Vec::new();
     if flat {
         groups.push((None, list.to_vec()));
     } else {
         for &i in list {
-            let k = (s.lights[i].night, s.lights[i].obj.clone());
+            let k = (s.lights[i].night, s.lights[i].obj.clone(), s.lights[i].filter.clone());
             match groups.last_mut() {
                 Some((Some(g), v)) if *g == k => v.push(i),
                 _ => groups.push((Some(k), vec![i])),
@@ -256,7 +329,7 @@ fn sheet(ui: &mut egui::Ui, a: &mut UiState, s: &mut Session, list: &[usize]) {
     }
     let tw = 120.0;
     for (k, ids) in groups {
-        if let Some((night, obj)) = &k {
+        if let Some((night, obj, _)) = &k {
             let c = s.counts(ids.iter().copied());
             let l0 = &s.lights[ids[0]];
             ui.horizontal(|ui| {
