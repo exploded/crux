@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// 2: string keywords were quoted twice (`''RA---TAN''`), so other
 /// programs didn't see the WCS.
 /// 3: data never clamped to 0 (empty) after the lift.
-pub const MOSAIC_VERSION: u32 = 3;
+pub const MOSAIC_VERSION: u32 = 4;
 /// Overlap block size, canvas pixels.
 const BLOCK: usize = 24;
 
@@ -782,6 +782,27 @@ fn star_ratio(ta: &Tile, tb: &Tile, pa: &[(f64, f64)], pb: &[(f64, f64)], bin: u
     Some((med.exp(), (n as f64).sqrt() / sd, n))
 }
 
+/// How far the panels' relative scale may be out (star photometry, flats).
+const SCALE_DOUBT: f64 = 0.02;
+
+/// How much each overlap block says about the sky: 1 on plain sky, less
+/// the brighter the nebula in it. `d` is the scaled difference, `level` the
+/// block's scaled brightness. Over the core of M 42 a 1% scale error is
+/// tens of ADU, and the fit explained it by bending the two panels in
+/// opposite directions: a dark band across one, a bright one across the
+/// other.
+fn sky_weights(d: &[f64], level: &[f64]) -> Vec<f64> {
+    if d.is_empty() {
+        return Vec::new();
+    }
+    let mut s = level.to_vec();
+    s.sort_by(f64::total_cmp);
+    let (sky, mid) = (s[s.len() / 10], s[s.len() / 2]);
+    let mut faint: Vec<f64> = d.iter().zip(level).filter(|(_, l)| **l <= mid).map(|(d, _)| *d).collect();
+    let sd = mad_sigma(&mut faint).max(1e-12);
+    level.iter().map(|l| 1.0 / (SCALE_DOUBT * (l - sky).max(0.0) / sd).hypot(1.0)).collect()
+}
+
 fn match_brightness(tiles: &[Option<Tile>], pairs: &Pairs, ratios: &[Option<(f64, f64, usize)>], curvature: bool) -> Vec<Brightness> {
     const K: usize = 6;
     let np = tiles.len();
@@ -830,6 +851,8 @@ fn match_brightness(tiles: &[Option<Tile>], pairs: &Pairs, ratios: &[Option<(f64
     for (i, j, bl) in pairs {
         let (si, sj) = (out[*i].scale, out[*j].scale);
         let d: Vec<f64> = bl.iter().map(|b| si * b.0 - sj * b.1).collect();
+        let level: Vec<f64> = bl.iter().map(|b| 0.5 * (si * b.0 + sj * b.1)).collect();
+        let wgt = sky_weights(&d, &level);
         let med = crate::stats::median_f64(&mut d.clone()).unwrap_or(0.0);
         let sd = mad_sigma(&mut d.clone()).max(1e-12);
         let idx: Vec<usize> = (0..d.len()).filter(|&k| (d[k] - med).abs() < 3.0 * sd).collect();
@@ -844,7 +867,7 @@ fn match_brightness(tiles: &[Option<Tile>], pairs: &Pairs, ratios: &[Option<(f64
             if curvature {
                 row.extend([(a + 3, ui * ui), (a + 4, ui * vi), (a + 5, vi * vi), (b + 3, -uj * uj), (b + 4, -uj * vj), (b + 5, -vj * vj)]);
             }
-            rows.push((row, -d[k], 1.0));
+            rows.push((row, -d[k], wgt[k]));
         }
     }
     let n_data = rows.len().max(1);
@@ -1287,6 +1310,20 @@ fn assemble_xisf(g: &Group, out: &Path, s: &Settings, cat: &Catalog, force: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nebula_in_an_overlap_counts_for_little() {
+        // Sky at 0.004 with 2e-5 of scatter; a third of the blocks hold
+        // nebula up to 0.05, where a 1% scale error is 25 sigma.
+        let level: Vec<f64> = (0..300).map(|i| if i < 200 { 0.004 } else { 0.004 + 0.046 * (i - 199) as f64 / 100.0 }).collect();
+        let d: Vec<f64> = level.iter().enumerate().map(|(i, l)| 2e-5 * ((i * 7919 % 13) as f64 / 6.0 - 1.0) + 0.01 * (l - 0.004)).collect();
+        let w = sky_weights(&d, &level);
+        assert!(w[..200].iter().all(|w| *w > 0.99), "sky keeps its weight");
+        assert!(w[299] < 0.05, "{}", w[299]);
+        let mean = w.iter().zip(&d).map(|(w, d)| w * w * d).sum::<f64>() / w.iter().map(|w| w * w).sum::<f64>();
+        let plain = d.iter().sum::<f64>() / d.len() as f64;
+        assert!(mean.abs() < 0.1 * plain.abs(), "{mean} vs {plain}");
+    }
 
     #[test]
     fn least_squares_recovers_a_plane() {

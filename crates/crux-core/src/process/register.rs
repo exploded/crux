@@ -177,7 +177,8 @@ fn refine_on(reference: &[Star], frame: &[Star], mut model: Homography) -> Optio
         last = (kept.len(), (res2.iter().map(|r| r * r).sum::<f64>() / res2.len().max(1) as f64).sqrt());
     }
     let (_, _, _, scale) = model.summary();
-    if (scale - 1.0).abs() > 0.02 {
+    // A dozen pairs in one spot fit a wrong model perfectly well there.
+    if (scale - 1.0).abs() > 0.02 || !crate::transparency::enough_paired(last.0, reference.len(), frame.len(), crate::transparency::MIN_PAIRED_TO_STACK) {
         return None;
     }
     Some((model, last.0, last.1))

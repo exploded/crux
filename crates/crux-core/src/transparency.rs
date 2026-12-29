@@ -6,9 +6,11 @@
 //! median flux ratio. Normalised so the cohort's best frame is 1.0.
 //!
 //! Matching: vote on reference−frame offsets of star pairs (finds the dither
-//! or re-pointing shift without a plate solve), trying the frame both as is
-//! and rotated 180° (meridian flip). Then mutual-nearest pairs and an affine
-//! refit, twice, with shrinking tolerance.
+//! or re-pointing shift without a plate solve), trying the frame as is, near
+//! 0° and 180° (meridian flip), then at whatever angle the separations of the
+//! bright stars suggest (a field shot again in another season with the camera
+//! turned). Then mutual-nearest pairs and an affine refit, twice, with
+//! shrinking tolerance.
 
 use crate::analysis::LightMetrics;
 use crate::stars::{Star, SATURATED};
@@ -107,9 +109,81 @@ fn vote(rv: &[Star], fv: &[Star], rot: Rot) -> (u32, (i32, i32)) {
     best
 }
 
+/// Bright stars whose separations suggest the rotation.
+const TURN_STARS: usize = 80;
+/// Histogram step for the rotation, degrees.
+const TURN_STEP: f64 = 0.1;
+/// Pairs closer than this say little about the angle (px).
+const TURN_MIN_SEP: f64 = 150.0;
+/// A match must pair at least this share of the shorter star list. The
+/// wrong turn can still line up a dozen stars in one crowded spot (the
+/// core of M 42) and be 50 px out at the corners. Thick cloud leaves few
+/// real pairs too (26 of 300 at 14% transparency), so reading the cloud
+/// asks for less than lining a frame up for the stack.
+const MIN_PAIRED: f64 = 0.05;
+pub const MIN_PAIRED_TO_STACK: f64 = 0.1;
+
+/// Whether `pairs` matches are at least `share` of the shorter list.
+pub fn enough_paired(pairs: usize, r: usize, f: usize, share: f64) -> bool {
+    pairs as f64 >= share * r.min(f) as f64
+}
+
+/// Rotations (degrees, −45…315) that could turn `f` onto `r`, likeliest
+/// first. The separation of two stars doesn't change with shift or
+/// rotation, so pairs of equal separation vote on the angle between them.
+/// Each vote counts both ways round (which star is which isn't known).
+fn turns(r: &[Star], f: &[Star]) -> Vec<f64> {
+    let pairs = |v: &[Star]| {
+        let v = &v[..v.len().min(TURN_STARS)];
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity(v.len() * v.len() / 2);
+        for (i, a) in v.iter().enumerate() {
+            for b in &v[i + 1..] {
+                let (dx, dy) = (b.x as f64 - a.x as f64, b.y as f64 - a.y as f64);
+                let d = dx.hypot(dy);
+                if d >= TURN_MIN_SEP {
+                    out.push((d, dy.atan2(dx).to_degrees()));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    };
+    let (rp, fp) = (pairs(r), pairs(f));
+    let n = (360.0 / TURN_STEP).round() as usize;
+    let mut hist = vec![0u32; n];
+    let mut lo = 0;
+    for &(d, af) in &fp {
+        while lo < rp.len() && rp[lo].0 < d - 1.5 {
+            lo += 1;
+        }
+        for &(_, ar) in rp[lo..].iter().take_while(|p| p.0 <= d + 1.5) {
+            for turn in [ar - af, ar - af + 180.0] {
+                hist[((turn.rem_euclid(360.0) / TURN_STEP) as usize).min(n - 1)] += 1;
+            }
+        }
+    }
+    let sum: Vec<u32> = (0..n).map(|i| hist[(i + n - 1) % n] + hist[i] + hist[(i + 1) % n]).collect();
+    let mut order: Vec<usize> = (0..n).filter(|&i| sum[i] > 0).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(sum[i]), i));
+    let mut out: Vec<f64> = Vec::new();
+    for i in order {
+        // The centre of the three bins' votes.
+        let c = (hist[(i + 1) % n] as f64 - hist[(i + n - 1) % n] as f64) / sum[i] as f64;
+        let a = ((i as f64 + 0.5 + c) * TURN_STEP + 45.0).rem_euclid(360.0) - 45.0;
+        if out.iter().all(|b| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs() > 0.5) {
+            out.push(a);
+            if out.len() == 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Match frame stars to reference stars. Both lists brightest first.
 /// Tries no rotation first; if that's weak, searches ±2° around 0° and
-/// 180° (meridian flips are never exactly 180°).
+/// 180° (meridian flips are never exactly 180°); if that's weak too, the
+/// angles the bright stars' separations suggest.
 pub fn match_stars(r: &[Star], f: &[Star], w: f64, h: f64) -> Option<StarMatch> {
     let rv = &r[..r.len().min(VOTE_STARS)];
     let fv = &f[..f.len().min(VOTE_STARS)];
@@ -137,6 +211,16 @@ pub fn match_stars(r: &[Star], f: &[Star], w: f64, h: f64) -> Option<StarMatch> 
             peak = p2;
             k = k2;
             angle = best.1;
+        }
+        if peak < 30 {
+            for a in turns(rv, fv) {
+                let (p, kk) = vote(rv, fv, Rot::new(a, w, h));
+                if p > peak {
+                    peak = p;
+                    k = kk;
+                    angle = a;
+                }
+            }
         }
     }
     if peak < 8 {
@@ -170,7 +254,7 @@ pub fn match_stars(r: &[Star], f: &[Star], w: f64, h: f64) -> Option<StarMatch> 
         }
     }
     // A real match between frames of one camera has scale ≈ 1.
-    if (t.det().abs() - 1.0).abs() > 0.02 || pairs.len() < 10 {
+    if (t.det().abs() - 1.0).abs() > 0.02 || pairs.len() < 10 || !enough_paired(pairs.len(), r.len(), f.len(), MIN_PAIRED) {
         return None;
     }
     let flipped = (angle - 180.0).abs() < 45.0;
@@ -501,6 +585,68 @@ mod tests {
         let m = match_stars(&r, &f, w, h).expect("match");
         assert!(m.flipped);
         assert!(m.pairs.len() > 250, "{}", m.pairs.len());
+    }
+
+    /// `n` stars over a full-size frame, brightest first.
+    fn field(n: usize, seed: u64, w: f64, h: f64) -> Vec<Star> {
+        let mut rng = crate::synth::Rng::new(seed);
+        (0..n)
+            .map(|i| Star {
+                x: (rng.uniform() * w) as f32,
+                y: (rng.uniform() * h) as f32,
+                flux: 1000.0 - i as f32,
+                peak: 1.0,
+                fwhm: 4.0,
+                hfr: 3.0,
+                ecc: 0.3,
+                pa: 0.0,
+                snr: 100.0,
+                area: 30,
+                flags: 0,
+            })
+            .collect()
+    }
+
+    /// The same stars through a camera turned by `deg` and moved.
+    fn turned(r: &[Star], deg: f64, shift: (f64, f64), w: f64, h: f64) -> Vec<Star> {
+        let rot = Rot::new(deg, w, h);
+        r.iter()
+            .map(|s| {
+                let (x, y) = rot.pt(s);
+                Star { x: (x + shift.0) as f32, y: (y + shift.1) as f32, ..*s }
+            })
+            .filter(|s| s.x > 0.0 && s.y > 0.0 && (s.x as f64) < w && (s.y as f64) < h)
+            .collect()
+    }
+
+    #[test]
+    fn matches_at_any_rotation() {
+        // 3.4° and a 200 px shift is M 42 in January against December.
+        let (w, h) = (6248.0, 4176.0);
+        let r = field(300, 3, w, h);
+        for deg in [3.4, -3.4, 40.0, 90.0, 176.6, 183.4, 271.3] {
+            let f = turned(&r, deg, (200.0, -120.0), w, h);
+            let m = match_stars(&r, &f, w, h).unwrap_or_else(|| panic!("no match at {deg}°"));
+            assert!(m.pairs.len() as f64 > 0.95 * f.len() as f64, "{deg}°: {} of {}", m.pairs.len(), f.len());
+            assert_eq!(m.flipped, (deg - 180.0).abs() < 45.0, "{deg}°");
+            // Every pair is the same star.
+            assert!(m.pairs.iter().filter(|&&(a, b)| r[a].flux == f[b].flux).count() as f64 > 0.98 * m.pairs.len() as f64);
+        }
+    }
+
+    #[test]
+    fn a_few_pairs_in_one_spot_are_not_a_match() {
+        // Two different fields that share only a tight knot of 14 stars.
+        let (w, h) = (6248.0, 4176.0);
+        let knot = field(14, 5, 300.0, 300.0);
+        let mut a = field(286, 6, w, h);
+        let mut b = field(286, 7, w, h);
+        for (i, s) in knot.iter().enumerate() {
+            let k = Star { x: s.x + 3000.0, y: s.y + 2000.0, ..*s };
+            a.insert(i * 5, k);
+            b.insert(i * 5, k);
+        }
+        assert!(match_stars(&a, &b, w, h).is_none());
     }
 
     #[test]
