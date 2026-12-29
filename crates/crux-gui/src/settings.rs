@@ -307,7 +307,7 @@ fn grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 fn processing(ui: &mut Ui, p: &Pal, st: &mut SettingsUi, d: &mut Config, def: &Config) {
     w::card(ui, p, |ui| {
         w::h2(ui, "Processing");
-        w::muted(ui, p, "Defaults for the stacking steps and Autopilot. The Stack page can change them for one run.");
+        w::muted(ui, p, "Defaults for the stacking steps and Autopilot. The Image page can change them for one run.");
         ui.add_space(6.0);
         grid(ui, "set-proc", |ui| {
             folder(ui, p, "Workspace", "Where calibrated and registered frames, masters, mosaics and images go. Never inside your data folders.", &mut d.process.workspace, &def.process.workspace, &mut st.workspace_text);

@@ -894,7 +894,7 @@ fn header(ui: &mut Ui, a: &mut UiState, s: &Session, p: &Pal) {
     let full = ui.available_width();
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(Vec2::new((full - 340.0).max(200.0), 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            w::h1(ui, "Stack");
+            w::h1(ui, "Image");
             let out = a.stack.plan.as_ref().map(|pl| pl.out.display().to_string()).unwrap_or_default();
             let k = process_steps(a, s).len();
             let mut t = format!(
