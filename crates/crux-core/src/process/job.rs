@@ -290,7 +290,11 @@ fn library_pick(fp: Option<&crate::fingerprint::Fingerprints>, group: usize, kin
     let r = list.first().filter(|r| r.usable)?;
     let c = fp.candidates.get(r.cand)?;
     let word = if kind == FrameType::Dark { "dark" } else { "bias" };
-    notes.push(format!("{word}: {} from {} (the library's best match for these lights)", c.label, c.folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    let why = match fam.replaced_dark.filter(|_| kind == FrameType::Dark).and_then(|i| fp.candidates.get(i)) {
+        Some(own) => format!("better than this folder's {}, which is from another season", own.label),
+        None => "the library's best match for these lights".into(),
+    };
+    notes.push(format!("{word}: {} from {} ({why})", c.label, c.folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     if c.master {
         return c.files.first().map(|p| Source::File { path: p.clone() });
     }
@@ -394,7 +398,8 @@ pub fn plan(t: &Triage, root: &Path, decisions: Option<&Decisions>, settings: &S
         let d = decisions?;
         let m = &frames[i].meta;
         let k = crate::decisions::offset_key_of(root, kind, m.exptime, m.xbin.unwrap_or(1), m.width, m.height);
-        let p = PathBuf::from(d.offsets.get(&k)?);
+        let season = crate::group::season_of(&t.grouping.light_seasons, frames[i].class.night);
+        let p = PathBuf::from(d.offset_pick(&k, season)?.1);
         let f = frames.iter().position(|f| crate::paths::key(&f.meta.path) == crate::paths::key(&p));
         match f {
             Some(fi) if frames[fi].class.role == Role::Master => Some(Source::File { path: p }),
@@ -450,6 +455,13 @@ pub fn plan(t: &Triage, root: &Path, decisions: Option<&Decisions>, settings: &S
         let lc = group_of(i).and_then(|g| t.grouping.light_calibration.iter().find(|c| c.group == g.id));
         let dark = picked("dark", i)
             .inspect(|_| cn.push("dark: your choice".into()))
+            .or_else(|| {
+                // This folder's dark is from another season and the library
+                // has a better one.
+                let gid = group_of(i)?.id;
+                fp?.families.iter().find(|f| f.kind == FrameType::Light && f.groups.contains(&gid))?.replaced_dark?;
+                library_pick(fp, gid, FrameType::Dark, &out, &mut cn)
+            })
             .or_else(|| {
                 let &d = lc?.darks.first()?;
                 source_of_group(d, None, format!("masterDark_{}.xisf", safe_name(&groups[d].label)))

@@ -513,7 +513,7 @@ fn spread<T: Clone>(v: &[T], n: usize) -> Vec<T> {
 }
 
 /// Lights that one dark could calibrate: same exposure, binning, size,
-/// gain and offset.
+/// gain, offset and season.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Family {
     pub label: String,
@@ -528,6 +528,9 @@ pub struct Family {
     pub temp: Option<f64>,
     pub first: Option<NaiveDate>,
     pub last: Option<NaiveDate>,
+    /// The season these lights fall in (`Grouping::light_seasons`).
+    #[serde(default)]
+    pub season: Option<(NaiveDate, NaiveDate)>,
     pub n: usize,
     /// Groups in this folder.
     pub groups: Vec<usize>,
@@ -539,8 +542,12 @@ pub struct Family {
     /// Ranked candidates for the dark (dark flat for flats) and the bias.
     pub darks: Vec<Ranked>,
     pub bias: Vec<Ranked>,
-    /// What the folder's own matching picked (`group.rs`), as candidate indices.
+    /// What the lights are matched to, as candidate indices: the folder's own
+    /// matching (`group.rs`), or a better dark when that one is from another
+    /// season (then `replaced_dark` is the folder's own).
     pub current_dark: Option<usize>,
+    #[serde(default)]
+    pub replaced_dark: Option<usize>,
     pub current_bias: Option<usize>,
 }
 
@@ -642,7 +649,8 @@ pub fn build_from(
             continue;
         }
         let m = &frames[g.members[0]].meta;
-        let key = format!("{:.2}|{}|{}x{}|{:?}|{:?}", m.exptime.unwrap_or(0.0), m.xbin.unwrap_or(1), m.width, m.height, m.gain, m.offset);
+        let season = crate::group::season_of(&grouping.light_seasons, g.night).map(|s| s.0.to_string()).unwrap_or_default();
+        let key = format!("{:.2}|{}|{}x{}|{:?}|{:?}|{season}", m.exptime.unwrap_or(0.0), m.xbin.unwrap_or(1), m.width, m.height, m.gain, m.offset);
         fams.entry(key).or_default().push(g.id);
     }
     let mut families: Vec<Family> = Vec::new();
@@ -650,7 +658,12 @@ pub fn build_from(
         let members: Vec<usize> = gids.iter().flat_map(|g| grouping.groups[*g].members.iter().copied()).filter(|i| frames[*i].class.role == Role::Raw).collect();
         let mut good: Vec<usize> = members.iter().copied().filter(|i| !frames[*i].class.in_reject_dir && grade.get(i).is_none_or(|g| *g != Grade::Reject)).collect();
         good.sort_by_key(|i| frames[*i].class.local_time);
-        families.push(new_family(FrameType::Light, frames, gids.clone(), &members, spread(&good, LIGHT_SAMPLE)));
+        let mut fam = new_family(FrameType::Light, frames, gids.clone(), &members, spread(&good, LIGHT_SAMPLE));
+        fam.season = crate::group::season_of(&grouping.light_seasons, fam.first);
+        if let Some((a, _)) = fam.season.filter(|_| grouping.light_seasons.len() > 1) {
+            fam.label.push_str(&format!(" · {}", a.format("%b %Y")));
+        }
+        families.push(fam);
     }
     // Flats: one family per size and binning (they need bias or dark flats).
     let mut ffam: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -768,6 +781,14 @@ pub fn build_from(
         });
         fam.darks = darks;
         fam.bias = bias;
+        // This folder's own dark is from another season: use the better match.
+        if mine.iter().any(|c| c.dark_far) {
+            // With no hot pixels to compare, the nearer one.
+            let nearer = |r: &&Ranked| r.usable && r.hot.is_none() && fam.current_dark.is_some_and(|c| days_from(&cands[r.cand], fam) < days_from(&cands[c], fam));
+            if let Some(better) = fam.better_dark().or_else(|| fam.darks.first().filter(nearer)).map(|r| r.cand) {
+                fam.replaced_dark = fam.current_dark.replace(better);
+            }
+        }
     }
     Fingerprints { candidates: cands, families, seconds: t0.elapsed().as_secs_f64() }
 }
@@ -793,6 +814,7 @@ fn new_family(kind: FrameType, frames: &[Frame], groups: Vec<usize>, members: &[
         temp: (!temps.is_empty()).then(|| temps[temps.len() / 2]),
         first: nights.iter().min().copied(),
         last: nights.iter().max().copied(),
+        season: None,
         n: members.len(),
         groups,
         sample: sample.iter().map(|i| frames[*i].meta.path.clone()).collect(),
@@ -801,6 +823,7 @@ fn new_family(kind: FrameType, frames: &[Frame], groups: Vec<usize>, members: &[
         darks: Vec::new(),
         bias: Vec::new(),
         current_dark: None,
+        replaced_dark: None,
         current_bias: None,
     }
 }

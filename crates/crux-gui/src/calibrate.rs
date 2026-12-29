@@ -190,15 +190,39 @@ fn right(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
 
 // ---------------------------------------------------------------- matching graph
 
-/// The dark (or bias) the lights will use: yours, else the fingerprint's
-/// current match, as (label, is yours, better available).
-fn offset_node(a: &UiState, s: &Session, kind: &str) -> Option<(String, bool, Option<String>)> {
+/// A dark or bias in the matching graph, with the rows (night × filter) it serves.
+struct OffsetNode {
+    kind: &'static str,
+    rows: Vec<usize>,
+    /// Label, is yours, a better one available. `None`: not matched (yet).
+    info: Option<(String, bool, Option<String>)>,
+}
+
+/// One node per dark (or bias) in use: seasons can have different ones.
+fn offset_nodes(a: &UiState, s: &Session, choices: &[FlatChoice], kind: &'static str) -> Vec<OffsetNode> {
+    let mut v: Vec<OffsetNode> = Vec::new();
+    for (i, c) in choices.iter().enumerate() {
+        let info = offset_node(a, s, kind, c);
+        match v.iter_mut().find(|n| n.info == info) {
+            Some(n) => n.rows.push(i),
+            None => v.push(OffsetNode { kind, rows: vec![i], info }),
+        }
+    }
+    v
+}
+
+/// The dark (or bias) one night's lights will use: yours, else the
+/// fingerprint's current match, as (label, is yours, better available).
+fn offset_node(a: &UiState, s: &Session, kind: &str, c: &FlatChoice) -> Option<(String, bool, Option<String>)> {
     let fp = a.cal.fp.as_ref()?;
-    let fam = fp.families.iter().find(|f| f.kind == FrameType::Light)?;
+    let groups = &s.triage.grouping.groups;
+    let serves = |f: &&Family| f.groups.iter().filter_map(|g| groups.get(*g)).any(|g| g.night == Some(c.night) && g.filter.as_deref().unwrap_or_default().eq_ignore_ascii_case(&c.filter));
+    let mut lights = fp.families.iter().filter(|f| f.kind == FrameType::Light);
+    let fam = lights.clone().find(serves).or_else(|| lights.next())?;
     let list = if kind == "dark" { &fam.darks } else { &fam.bias };
     let cur = if kind == "dark" { fam.current_dark } else { fam.current_bias };
-    let yours = s.decisions.offsets.get(&crux_core::decisions::offset_key(&s.root, kind, fam));
-    let pick = yours.and_then(|k| list.iter().find(|r| fp.candidates[r.cand].files.iter().chain(&fp.candidates[r.cand].copies).any(|f| &crux_core::paths::key(f) == k)));
+    let yours = s.decisions.family_offset(&s.root, kind, fam).map(|(_, v)| v);
+    let pick = yours.and_then(|k| list.iter().find(|r| fp.candidates[r.cand].files.iter().chain(&fp.candidates[r.cand].copies).any(|f| crux_core::paths::key(f) == k)));
     let r = pick.or_else(|| cur.and_then(|c| list.iter().find(|r| r.cand == c))).or(list.first())?;
     let better = if kind == "dark" && pick.is_none() { fam.better_dark().map(|b| fp.candidates[b.cand].label.clone()) } else { None };
     Some((fp.candidates[r.cand].label.clone(), pick.is_some(), better))
@@ -220,7 +244,11 @@ fn graph(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
     let row_h = 30.0;
     let top = 26.0;
     let wd = ui.available_width().max(360.0);
-    let ht = top + row_h * choices.len() as f32 + 8.0;
+    let mut offsets = offset_nodes(a, s, &choices, "dark");
+    offsets.extend(offset_nodes(a, s, &choices, "bias"));
+    // Two nodes keep a gap; more of them sit a row apart at the closest.
+    let offset_span = (row_h * (choices.len() - 1) as f32).max(if offsets.len() > 2 { row_h * (offsets.len() - 1) as f32 } else { row_h * 1.5 });
+    let ht = top + (row_h * choices.len() as f32).max(offset_span + row_h) + 8.0;
     let (rect, graph_resp) = ui.allocate_exact_size(Vec2::new(wd, ht), Sense::hover());
     let pa = ui.painter_at(rect.expand(2.0));
     let (c1, c2, c3) = (rect.left(), rect.left() + wd * 0.40, rect.left() + wd * 0.74);
@@ -250,10 +278,8 @@ fn graph(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
         last = y;
         node_y.insert(k.clone(), y);
     }
-    let dark = offset_node(a, s, "dark");
-    let bias = offset_node(a, s, "bias");
-    let dark_y = ly(0);
-    let bias_y = ly(choices.len().saturating_sub(1)).max(dark_y + row_h * 1.5);
+    // Darks first, then bias, spread down the column.
+    let offset_y = |k: usize| ly(0) + offset_span * k as f32 / (offsets.len() - 1).max(1) as f32;
     let nw = c3 - c2 - 18.0;
     let ow = rect.right() - c3 - 2.0;
     let bezier = |a: Pos2, b: Pos2| -> Vec<Pos2> {
@@ -302,14 +328,14 @@ fn graph(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
         let col = if c.pinned { p.accent } else { p.grade(c.grade) };
         let hot = hovered_link == Some(i);
         draw(&pa, links[i].clone(), Stroke::new(if hot { 2.5 } else { 1.5 }, alpha(col, if hot { 1.0 } else { 0.75 })), c.grade != Grade::Good);
-        if dark.is_some() {
-            curve(&pa, Pos2::new(c1 + lw, y), Pos2::new(c3, dark_y), Stroke::new(1.0, alpha(p.faint, 0.45)), false);
+        for (k, _) in offsets.iter().enumerate().filter(|(_, n)| n.kind == "dark" && n.info.is_some() && n.rows.contains(&i)) {
+            curve(&pa, Pos2::new(c1 + lw, y), Pos2::new(c3, offset_y(k)), Stroke::new(1.0, alpha(p.faint, 0.45)), false);
         }
     }
-    if bias.is_some() {
-        for (k, y) in &node_y {
-            if k != "none" {
-                curve(&pa, Pos2::new(c2 + nw, *y), Pos2::new(c3, bias_y), Stroke::new(1.0, alpha(p.faint, 0.45)), false);
+    for (k, n) in offsets.iter().enumerate().filter(|(_, n)| n.kind == "bias" && n.info.is_some()) {
+        for (key, y) in &node_y {
+            if key != "none" && nodes[key].0.iter().any(|i| n.rows.contains(i)) {
+                curve(&pa, Pos2::new(c2 + nw, *y), Pos2::new(c3, offset_y(k)), Stroke::new(1.0, alpha(p.faint, 0.45)), false);
             }
         }
     }
@@ -357,9 +383,10 @@ fn graph(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
         }
     }
     // Dark and bias nodes.
-    for (y, node, what) in [(dark_y, &dark, "dark"), (bias_y, &bias, "bias")] {
+    for (k, n) in offsets.iter().enumerate() {
+        let (y, what) = (offset_y(k), n.kind);
         let r = Rect::from_min_size(Pos2::new(c3, y - 12.0), Vec2::new(ow, 24.0));
-        match node {
+        match &n.info {
             Some((label, yours, better)) => {
                 let col = if *yours { p.accent } else if better.is_some() { p.warn } else { p.line };
                 pa.rect(r, CornerRadius::same(6), p.panel2, Stroke::new(1.0, col), StrokeKind::Inside);
@@ -368,7 +395,7 @@ fn graph(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
                 }
                 pa.text(Pos2::new(r.left() + 8.0, y), egui::Align2::LEFT_CENTER, short(label, (ow / 6.6) as usize), body(11.5), p.fg);
                 if let Some(b) = better {
-                    ui.interact(r, ui.scope_id().with(("caloff", what)), Sense::hover()).on_hover_text(format!("{b} matches the lights' hot pixels better. See Darks and bias below."));
+                    ui.interact(r, ui.scope_id().with(("caloff", k)), Sense::hover()).on_hover_text(format!("{b} matches the lights' hot pixels better. See Darks and bias below."));
                 }
             }
             None => {
@@ -980,7 +1007,7 @@ fn darks_card(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
         .font(semibold(13.0)),
     );
     ui.add_space(4.0);
-    let mut action: Option<(String, Option<std::path::PathBuf>)> = None;
+    let mut action: Option<(&'static str, Option<std::path::PathBuf>)> = None;
     for (title, list, cur, kind) in [
         (if fam.kind == FrameType::Light { "Darks" } else { "Dark flats" }, &fam.darks, fam.current_dark, "dark"),
         ("Bias", &fam.bias, fam.current_bias, "bias"),
@@ -991,18 +1018,17 @@ fn darks_card(ui: &mut Ui, a: &mut UiState, s: &mut Session, p: &Pal) {
             ui.label(RichText::new("None in the library.").font(body(12.5)).color(p.muted));
             continue;
         }
-        let okey = crux_core::decisions::offset_key(&s.root, kind, fam);
-        let yours = s.decisions.offsets.get(&okey).cloned();
+        let yours = s.decisions.family_offset(&s.root, kind, fam).map(|(_, v)| v.to_string());
         for (k, r) in list.iter().enumerate() {
-            offset_row(ui, a, p, &fp, fam, fi, k, r, cur, yours.as_deref(), &okey, &mut action);
+            offset_row(ui, a, p, &fp, fam, fi, k, r, cur, yours.as_deref(), kind, &mut action);
         }
     }
-    if let Some((key, file)) = action {
+    if let Some((kind, file)) = action {
         let msg = match &file {
             Some(f) => format!("Using {} for these lights. Saved in your decisions.", f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
             None => "Back to crux's choice.".into(),
         };
-        s.pick_offset(key, file.as_deref());
+        s.pick_offset(kind, fam, file.as_deref());
         a.toast(ui.ctx(), msg, false);
     }
 }
@@ -1019,8 +1045,8 @@ fn offset_row(
     r: &Ranked,
     cur: Option<usize>,
     yours: Option<&str>,
-    okey: &str,
-    action: &mut Option<(String, Option<std::path::PathBuf>)>,
+    kind: &'static str,
+    action: &mut Option<(&'static str, Option<std::path::PathBuf>)>,
 ) {
     let c = &fp.candidates[r.cand];
     let is_yours = yours.is_some_and(|y| c.files.iter().chain(&c.copies).any(|f| crux_core::paths::key(f) == y));
@@ -1067,10 +1093,10 @@ fn offset_row(
             ui.horizontal(|ui| {
                 if is_yours {
                     if w::button(ui, p, "Back to crux's choice", w::Kind::Ghost, None).clicked() {
-                        *action = Some((okey.to_string(), None));
+                        *action = Some((kind, None));
                     }
                 } else if r.usable && !(yours.is_none() && cur == Some(r.cand)) && w::button(ui, p, "Use this one", w::Kind::Normal, None).clicked() {
-                    *action = Some((okey.to_string(), first));
+                    *action = Some((kind, first));
                 }
                 ui.label(RichText::new(c.folder.display().to_string()).font(body(11.0)).color(p.faint));
             });

@@ -310,7 +310,7 @@ fn run_folder_inner(dir: &Path, opts: &Options, cat: Option<&crate::catalog::Cat
     progress(Event::Stage("Planning".into()));
     let mut s = job::Settings::from_config(&cfg);
     s.workspace = opts.workspace.clone();
-    let lacking = t.grouping.light_calibration.iter().any(|c| c.darks.is_empty() || c.bias.is_empty());
+    let lacking = t.grouping.needs_library_offsets();
     let fp = if lacking {
         progress(Event::Stage("Looking for darks and bias in the folders beside it and the calibration library".into()));
         let others = crate::fingerprint::other_folders(dir, &cfg, &[]);

@@ -1383,8 +1383,8 @@ fn process(cli: &Cli, dir: &Path, workspace: Option<&Path>, keep_calibrated: boo
     s.reference = reference;
     s.integrate &= !no_integrate;
     let cat = crux_core::catalog::Catalog::find();
-    // Darks or bias missing here: rank the library's.
-    let lacking = t.grouping.light_calibration.iter().any(|c| c.darks.is_empty() || c.bias.is_empty());
+    // Darks or bias missing here, or from another season: rank the library's.
+    let lacking = t.grouping.needs_library_offsets();
     let fp = if lacking || !also.is_empty() { Some(library_fingerprints(cli, &cfg, &t, dir, also)?.0) } else { None };
     let plan = job::plan(&t, dir, decisions.as_ref(), &s, cat.as_ref(), fp.as_ref())?;
     println!("Processing {} → {}", dir.display(), plan.out.display());

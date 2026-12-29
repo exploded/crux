@@ -376,15 +376,8 @@ impl Session {
     }
 
     /// Choose the dark or bias for a family of lights (`None`: crux's choice).
-    pub fn pick_offset(&mut self, key: String, file: Option<&std::path::Path>) {
-        match file {
-            Some(f) => {
-                self.decisions.offsets.insert(key, crux_core::paths::key(f));
-            }
-            None => {
-                self.decisions.offsets.remove(&key);
-            }
-        }
+    pub fn pick_offset(&mut self, kind: &str, fam: &crux_core::fingerprint::Family, file: Option<&std::path::Path>) {
+        self.decisions.set_family_offset(&self.root, kind, fam, file);
         self.save_decisions();
         self.generation += 1;
     }

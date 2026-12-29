@@ -533,6 +533,11 @@ impl Default for Scan {
 pub struct Grouping {
     /// Darks match lights within this many °C.
     pub dark_temp_tolerance_c: f64,
+    /// Lights and darks further apart than this many days are different
+    /// seasons: each season gets its own dark, and a folder's own dark that
+    /// is further from the lights gives way to a better match in the library
+    /// (a sensor gains hot pixels over the months).
+    pub dark_days: i64,
     /// Relative exposure tolerance for dark matching (0.005 = 0.5%).
     pub exposure_tolerance: f64,
     /// Folder names that hold rejects (case-insensitive, `*` wildcards).
@@ -546,6 +551,7 @@ impl Default for Grouping {
     fn default() -> Self {
         Grouping {
             dark_temp_tolerance_c: 1.0,
+            dark_days: 120,
             exposure_tolerance: 0.005,
             reject_dirs: ["BAD", "*.bad", "reject*"].map(String::from).to_vec(),
             reject_names: vec!["BAD_*".into()],

@@ -56,7 +56,12 @@ pub struct FlatCandidate {
 pub struct Calibration {
     /// Light or flat group being calibrated.
     pub group: usize,
+    /// Nearest in time first (sets within two weeks of the nearest count as
+    /// equally near).
     pub darks: Vec<usize>,
+    /// The first dark is more than `grouping.dark_days` from these lights.
+    #[serde(default)]
+    pub dark_far: bool,
     pub bias: Vec<usize>,
     pub dark_flats: Vec<usize>,
     /// Lights only; nearest night first.
@@ -73,6 +78,10 @@ pub struct Grouping {
     pub flat_calibration: Vec<Calibration>,
     /// Night → light group ids.
     pub sessions: BTreeMap<NaiveDate, Vec<usize>>,
+    /// The lights' nights as seasons (first, last), each calibrated with its
+    /// own dark (see `seasons`).
+    #[serde(default)]
+    pub light_seasons: Vec<(NaiveDate, NaiveDate)>,
     /// Frames not grouped: processed products and unknown types.
     pub ungrouped: Vec<usize>,
     /// Problems found while grouping, in plain English.
@@ -83,6 +92,33 @@ impl Grouping {
     pub fn by_kind(&self, kind: FrameType) -> impl Iterator<Item = &Group> {
         self.groups.iter().filter(move |g| g.kind == kind)
     }
+
+    /// The library's darks and bias are worth ranking: some lights have none
+    /// here, or only a dark from another season.
+    pub fn needs_library_offsets(&self) -> bool {
+        self.light_calibration.iter().any(|c| c.darks.is_empty() || c.bias.is_empty() || c.dark_far)
+    }
+}
+
+/// Nights as seasons (first, last): a new one starts when a night is more
+/// than `days` after the first of the current one. A sensor's hot pixels grow
+/// over the months, so one dark can't serve lights a year apart.
+pub fn seasons(mut nights: Vec<NaiveDate>, days: i64) -> Vec<(NaiveDate, NaiveDate)> {
+    nights.sort();
+    let mut out: Vec<(NaiveDate, NaiveDate)> = Vec::new();
+    for n in nights {
+        match out.last_mut() {
+            Some(s) if (n - s.0).num_days() <= days => s.1 = n,
+            _ => out.push((n, n)),
+        }
+    }
+    out
+}
+
+/// The season a night falls in.
+pub fn season_of(seasons: &[(NaiveDate, NaiveDate)], night: Option<NaiveDate>) -> Option<(NaiveDate, NaiveDate)> {
+    let n = night?;
+    seasons.iter().copied().find(|s| s.0 <= n && n <= s.1)
 }
 
 pub fn fmt_exp(e: f64) -> String {
@@ -144,6 +180,9 @@ pub fn build(frames: &[Frame], cfg: &Config) -> Grouping {
     let mut ungrouped = Vec::new();
     let shared = exposure_clusters(frames.iter().filter_map(|f| f.meta.exptime).collect(), cfg.grouping.exposure_tolerance);
     let shared_exp = |e: f64| shared.binary_search_by(|p| p.0.total_cmp(&e)).map(|k| shared[k].1).unwrap_or(e);
+    // Raw darks from different seasons are different sets.
+    let dark_nights = frames.iter().filter(|f| f.class.frame_type == FrameType::Dark && f.class.role == Role::Raw).filter_map(|f| f.class.night).collect();
+    let dark_seasons = seasons(dark_nights, cfg.grouping.dark_days);
     for (i, f) in frames.iter().enumerate() {
         let m = &f.meta;
         let c = &f.class;
@@ -169,10 +208,11 @@ pub fn build(frames: &[Frame], cfg: &Config) -> Grouping {
                 // 29 °C in one night) drifts, and splitting by its sensor
                 // temperature left each set a few frames.
                 FrameType::Dark => format!(
-                    "D|{exp}|{}|{}|{bin}|{}|{size}",
+                    "D|{exp}|{}|{}|{bin}|{}|{size}|{}",
                     opt(m.gain),
                     opt(m.offset),
-                    m.set_temp.map(|t| format!("{:.0}", t)).unwrap_or_default()
+                    m.set_temp.map(|t| format!("{:.0}", t)).unwrap_or_default(),
+                    season_of(&dark_seasons, c.night).map(|s| s.0.to_string()).unwrap_or_default()
                 ),
                 FrameType::Bias => format!("B|{}|{}|{bin}|{size}", opt(m.gain), opt(m.offset)),
                 FrameType::DarkFlat => format!("DF|{exp}|{}|{}|{bin}|{size}", opt(m.gain), opt(m.offset)),
@@ -197,6 +237,16 @@ pub fn build(frames: &[Frame], cfg: &Config) -> Grouping {
     for (i, g) in groups.iter_mut().enumerate() {
         g.id = i;
     }
+    // Dark sets told apart only by their season say when they were taken.
+    let mut same: HashMap<String, Vec<usize>> = HashMap::new();
+    for g in groups.iter().filter(|g| g.kind == FrameType::Dark && !g.master) {
+        same.entry(g.label.clone()).or_default().push(g.id);
+    }
+    for id in same.into_values().filter(|v| v.len() > 1).flatten() {
+        if let Some(n) = groups[id].night {
+            groups[id].label.push_str(&format!(" · {n}"));
+        }
+    }
     let warnings = trace_masters(frames, &mut groups);
 
     let mut sessions: BTreeMap<NaiveDate, Vec<usize>> = BTreeMap::new();
@@ -206,6 +256,7 @@ pub fn build(frames: &[Frame], cfg: &Config) -> Grouping {
         }
     }
 
+    let light_seasons = seasons(sessions.keys().copied().collect(), cfg.grouping.dark_days);
     let light_calibration = groups
         .iter()
         .filter(|g| g.kind == FrameType::Light && !g.master)
@@ -217,7 +268,7 @@ pub fn build(frames: &[Frame], cfg: &Config) -> Grouping {
         .map(|g| match_flat(g, &groups, cfg))
         .collect();
 
-    Grouping { groups, light_calibration, flat_calibration, sessions, ungrouped, warnings }
+    Grouping { groups, light_calibration, flat_calibration, sessions, light_seasons, ungrouped, warnings }
 }
 
 /// Link each master to the raw set it was integrated from, by overlapping
@@ -394,16 +445,31 @@ fn note_unknown(notes: &mut Vec<String>, cal: &Group, unknown: &[&str]) {
     }
 }
 
+/// Sets this many days further away than the nearest are as good in time.
+const SAME_TIME_DAYS: i64 = 14;
+
+/// Days between a group's night and a calibration set (0 inside its span).
+fn days_apart(target: &Group, cal: &Group) -> Option<i64> {
+    let n = target.night?;
+    let a = cal.first.map(|t| t.date()).or(cal.night)?;
+    let b = cal.last.map(|t| t.date()).unwrap_or(a);
+    Some((a - n).num_days().max((n - b).num_days()).max(0))
+}
+
 /// Pick calibration groups of `kind` compatible with `target`, ranked by
-/// fewest unknown fields then most frames.
-fn pick(target: &Group, groups: &[Group], kind: FrameType, exp: Option<(Option<f64>, f64)>, temp_tol: Option<f64>, notes: &mut Vec<String>) -> Vec<usize> {
+/// fewest unknown fields then most frames. With `by_date` (days), the
+/// nearest in time come first; an undated set counts as that far away.
+fn pick(target: &Group, groups: &[Group], kind: FrameType, exp: Option<(Option<f64>, f64)>, temp_tol: Option<f64>, by_date: Option<i64>, notes: &mut Vec<String>) -> Vec<usize> {
     let mut found: Vec<(usize, Vec<&str>)> = groups
         .iter()
         .filter(|c| c.kind == kind && !c.retired)
         .filter(|c| exp.is_none_or(|(e, rel)| exposure_matches(e, c.exptime, rel)))
         .filter_map(|c| compatible(target, c, temp_tol).map(|u| (c.id, u)))
         .collect();
-    found.sort_by_key(|(id, u)| (u.len(), usize::MAX - groups[*id].active_count()));
+    let days = |id: usize| by_date.map(|far| days_apart(target, &groups[id]).unwrap_or(far)).unwrap_or(0);
+    let nearest = found.iter().map(|(id, _)| days(*id)).min().unwrap_or(0);
+    let late = |id: usize| Some(days(id)).filter(|d| *d > nearest + SAME_TIME_DAYS).unwrap_or(0);
+    found.sort_by_key(|(id, u)| (late(*id), u.len(), usize::MAX - groups[*id].active_count()));
     if let Some((id, u)) = found.first() {
         note_unknown(notes, &groups[*id], u);
     }
@@ -413,7 +479,13 @@ fn pick(target: &Group, groups: &[Group], kind: FrameType, exp: Option<(Option<f
 fn match_light(g: &Group, groups: &[Group], cfg: &Config) -> Calibration {
     let mut c = Calibration { group: g.id, ..Default::default() };
     let tol = cfg.grouping.dark_temp_tolerance_c;
-    c.darks = pick(g, groups, FrameType::Dark, Some((g.exptime, cfg.grouping.exposure_tolerance)), Some(tol), &mut c.notes);
+    c.darks = pick(g, groups, FrameType::Dark, Some((g.exptime, cfg.grouping.exposure_tolerance)), Some(tol), Some(cfg.grouping.dark_days), &mut c.notes);
+    if let Some((d, days)) = c.darks.first().and_then(|&d| Some((d, days_apart(g, &groups[d])?))) {
+        if days > cfg.grouping.dark_days {
+            c.dark_far = true;
+            c.notes.push(format!("{}: {days} days from these lights; the sensor may have gained hot pixels", groups[d].label));
+        }
+    }
     if c.darks.is_empty() {
         let mut msg = format!("no {} darks at {}", g.exptime.map(fmt_exp).unwrap_or("?".into()), settings(g, true));
         let near: Vec<String> = groups
@@ -426,7 +498,7 @@ fn match_light(g: &Group, groups: &[Group], cfg: &Config) -> Calibration {
         }
         c.missing.push(msg);
     }
-    c.bias = pick(g, groups, FrameType::Bias, None, None, &mut c.notes);
+    c.bias = pick(g, groups, FrameType::Bias, None, None, None, &mut c.notes);
     if c.bias.is_empty() && c.darks.is_empty() {
         c.missing.push(format!("no bias at {}", settings(g, false)));
     }
@@ -468,10 +540,10 @@ fn match_light(g: &Group, groups: &[Group], cfg: &Config) -> Calibration {
 /// aren't in `Grouping::flat_calibration`).
 pub fn match_flat(g: &Group, groups: &[Group], cfg: &Config) -> Calibration {
     let mut c = Calibration { group: g.id, ..Default::default() };
-    c.bias = pick(g, groups, FrameType::Bias, None, None, &mut c.notes);
-    c.dark_flats = pick(g, groups, FrameType::DarkFlat, Some((g.exptime, 0.05)), None, &mut c.notes);
+    c.bias = pick(g, groups, FrameType::Bias, None, None, None, &mut c.notes);
+    c.dark_flats = pick(g, groups, FrameType::DarkFlat, Some((g.exptime, 0.05)), None, None, &mut c.notes);
     if c.dark_flats.is_empty() {
-        c.darks = pick(g, groups, FrameType::Dark, Some((g.exptime, 0.05)), None, &mut c.notes);
+        c.darks = pick(g, groups, FrameType::Dark, Some((g.exptime, 0.05)), None, Some(cfg.grouping.dark_days), &mut c.notes);
     }
     if c.bias.is_empty() && c.dark_flats.is_empty() && c.darks.is_empty() {
         c.missing.push(format!(

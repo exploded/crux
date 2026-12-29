@@ -37,12 +37,17 @@ pub fn flat_key(root: &Path, filter: &str, night: chrono::NaiveDate) -> String {
     format!("{}|{}|{}", key(root), filter.to_uppercase(), night)
 }
 
-/// "<folder>|dark|300|6248x4176": the dark (or bias) for a family of lights.
+/// "<folder>|dark|300.00|1|6248x4176|2026-11-08": the dark (or bias) for a
+/// family of lights, dated by the first night of its season.
 pub fn offset_key(root: &Path, kind: &str, family: &crate::fingerprint::Family) -> String {
-    offset_key_of(root, kind, family.exptime, family.binning, family.width, family.height)
+    let k = offset_key_of(root, kind, family.exptime, family.binning, family.width, family.height);
+    match family.season {
+        Some((a, _)) => format!("{k}|{a}"),
+        None => k,
+    }
 }
 
-/// `offset_key` from a light's own fields.
+/// `offset_key` from a light's own fields, without the season.
 pub fn offset_key_of(root: &Path, kind: &str, exptime: Option<f64>, binning: u32, width: u32, height: u32) -> String {
     format!("{}|{}|{:.2}|{}|{}x{}", key(root), kind, exptime.unwrap_or(0.0), binning, width, height)
 }
@@ -136,6 +141,38 @@ impl Decisions {
             None => {
                 self.overrides.remove(&key(path));
             }
+        }
+    }
+
+    /// Your dark or bias for lights of one season, as (its key, the file's
+    /// cache key). `base` is `offset_key_of`; a pick belongs to the season its
+    /// date falls in, so new nights don't lose it. Picks saved before seasons
+    /// have no date and serve every season without one of its own.
+    pub fn offset_pick(&self, base: &str, season: Option<(chrono::NaiveDate, chrono::NaiveDate)>) -> Option<(&str, &str)> {
+        let dated = season.and_then(|(a, b)| {
+            self.offsets.iter().find(|(k, _)| {
+                let date = k.strip_prefix(base).and_then(|r| r.strip_prefix('|')).and_then(|d| d.parse::<chrono::NaiveDate>().ok());
+                date.is_some_and(|d| a <= d && d <= b)
+            })
+        });
+        dated.or_else(|| self.offsets.get_key_value(base)).map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// `offset_pick` for a fingerprint family.
+    pub fn family_offset(&self, root: &Path, kind: &str, f: &crate::fingerprint::Family) -> Option<(&str, &str)> {
+        self.offset_pick(&offset_key_of(root, kind, f.exptime, f.binning, f.width, f.height), f.season)
+    }
+
+    /// Pick (or clear, with `None`) the dark or bias for a family of lights.
+    pub fn set_family_offset(&mut self, root: &Path, kind: &str, f: &crate::fingerprint::Family, file: Option<&Path>) {
+        let base = offset_key_of(root, kind, f.exptime, f.binning, f.width, f.height);
+        let old = self.offset_pick(&base, f.season).map(|(k, _)| k.to_string());
+        // An undated pick may still serve another season: only clearing removes it.
+        if let Some(k) = old.filter(|k| file.is_none() || *k != base) {
+            self.offsets.remove(&k);
+        }
+        if let Some(p) = file {
+            self.offsets.insert(offset_key(root, kind, f), key(p));
         }
     }
 
