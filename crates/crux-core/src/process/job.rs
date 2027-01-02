@@ -36,6 +36,8 @@ pub const PROCESS_VERSION: u32 = 2;
 /// 5: values below zero are lifted, not clamped to 0 ("no data"; M 42
 /// panel 3 S had 4,438 such holes, which the mosaic widened).
 pub const INTEGRATION_VERSION: u32 = 5;
+/// The same for masters with short exposures only (`hdr`).
+pub const HDR_VERSION: u32 = 1;
 
 /// Where a master comes from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -89,6 +91,10 @@ pub struct LightItem {
     /// registered as three channels (R, G, B), each stacked like a filter.
     #[serde(default)]
     pub bayer: Option<crate::cfa::Bayer>,
+    /// A short exposure for its field and filter (seconds, shared by its
+    /// set): stacked apart, for what the main exposure burns out (`hdr`).
+    #[serde(default)]
+    pub short: Option<f64>,
 }
 
 /// A colour channel's registered frame: `<folder>\R\<name>` beside where a
@@ -142,6 +148,23 @@ pub struct StackPlan {
     /// dual-band filter is in both green and blue (`cfa::dual_band`).
     #[serde(default)]
     pub also: Option<u8>,
+    /// Short exposures of the same field and filter, longest first.
+    #[serde(default)]
+    pub shorts: Vec<ShortPlan>,
+}
+
+/// One short exposure's own stack, merged into the master light where the
+/// main exposure is burnt out (`hdr`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortPlan {
+    /// Seconds per sub.
+    pub exptime: f64,
+    /// Indices into the field's lights.
+    pub lights: Vec<usize>,
+    /// Index into `lights`, and its stars, as in `StackPlan`.
+    pub reference: usize,
+    pub stars: Vec<(f32, f32)>,
+    pub out: PathBuf,
 }
 
 impl StackPlan {
@@ -153,9 +176,18 @@ impl StackPlan {
     /// Every input: (index into `lights`, registered frame), the `also`
     /// channel's frames after the main ones.
     pub fn inputs(&self, field: &FieldPlan) -> Vec<(usize, PathBuf)> {
-        let mut v: Vec<(usize, PathBuf)> = self.lights.iter().enumerate().map(|(k, &i)| (k, field.lights[i].output(self.channel))).collect();
+        self.inputs_of(&self.lights, field)
+    }
+
+    /// The same for one of `shorts`.
+    pub fn short_inputs(&self, short: &ShortPlan, field: &FieldPlan) -> Vec<(usize, PathBuf)> {
+        self.inputs_of(&short.lights, field)
+    }
+
+    fn inputs_of(&self, lights: &[usize], field: &FieldPlan) -> Vec<(usize, PathBuf)> {
+        let mut v: Vec<(usize, PathBuf)> = lights.iter().enumerate().map(|(k, &i)| (k, field.lights[i].output(self.channel))).collect();
         if let Some(c) = self.also {
-            v.extend(self.lights.iter().enumerate().map(|(k, &i)| (k, field.lights[i].output(Some(c)))));
+            v.extend(lights.iter().enumerate().map(|(k, &i)| (k, field.lights[i].output(Some(c)))));
         }
         v
     }
@@ -189,6 +221,10 @@ pub struct Settings {
     /// Also write a FITS copy beside each integrated master (`[process] fits`).
     #[serde(default)]
     pub fits: bool,
+    /// Use short exposures where the main ones are burnt out; off leaves
+    /// them out altogether (`[process] short_exposures`).
+    #[serde(default = "yes")]
+    pub shorts: bool,
 }
 
 fn yes() -> bool {
@@ -233,6 +269,7 @@ impl Settings {
             integrate: p.integrate,
             combine: combine_settings(p),
             fits: p.fits,
+            shorts: p.short_exposures,
         }
     }
 }
@@ -554,13 +591,27 @@ pub fn plan(t: &Triage, root: &Path, decisions: Option<&Decisions>, settings: &S
     let mut fields = Vec::new();
     let mut learned = crate::solve::Learned::default();
     let tpl = std::time::Instant::now();
-    for (object, ids) in &by_field {
+    for (object, ids) in by_field.iter_mut() {
+        // Short exposures (`hdr::tiers`): stacked apart, and never what the
+        // others are registered to.
+        let lights: Vec<(String, f64)> = ids.iter().map(|&i| (frames[i].meta.filter.clone().unwrap_or_default().to_uppercase(), frames[i].meta.exptime.unwrap_or(0.0))).collect();
+        let short: HashMap<usize, f64> = ids.iter().zip(super::hdr::tiers(&lights)).filter_map(|(&i, e)| Some((i, e?))).collect();
+        if !settings.shorts && !short.is_empty() {
+            let left = skipped_by_field.entry(object.clone()).or_default();
+            ids.retain(|i| {
+                if short.contains_key(i) {
+                    left.push((frames[*i].meta.path.clone(), "short exposure (switched off)".into()));
+                }
+                !short.contains_key(i)
+            });
+        }
+        let ids = &*ids;
         let score = |i: usize| {
             let m = &t.metrics[&i];
             register::reference_score(m.n_stars, m.fwhm, m.ecc, t.report_for(i).and_then(|r| r.transparency.as_ref()).map(|x| x.value))
         };
         let forced = settings.reference.as_ref().and_then(|f| ids.iter().copied().find(|&i| frames[i].meta.file_name().contains(f.as_str())));
-        let Some(r0) = forced.or_else(|| ids.iter().copied().max_by(|&a, &b| score(a).total_cmp(&score(b)).then(b.cmp(&a)))) else { continue };
+        let Some(r0) = forced.or_else(|| ids.iter().copied().filter(|i| !short.contains_key(i)).max_by(|&a, &b| score(a).total_cmp(&score(b)).then(b.cmp(&a)))) else { continue };
         let rm = &t.metrics[&r0];
         let (w, h) = (rm.width as f64, rm.height as f64);
         let mut ref_solution: Option<Option<crate::solve::Solution>> = None;
@@ -631,6 +682,7 @@ pub fn plan(t: &Triage, root: &Path, decisions: Option<&Decisions>, settings: &S
                 exptime: f.meta.exptime.unwrap_or(0.0),
                 fwhm: m.fwhm,
                 bayer: f.meta.bayer(),
+                short: short.get(&i).copied(),
             });
         }
         unique_outputs(&mut lights, root);
@@ -687,32 +739,56 @@ fn plan_stacks(t: &Triage, fields: &[FieldPlan], out: &Path) -> Vec<StackPlan> {
         for ((_, front, _, _), ids) in &by_filter {
             *frames_by_front.entry(front.as_str()).or_default() += ids.len();
         }
-        for ((name, front, channel, also), ids) in by_filter.clone() {
+        for ((name, front, channel, also), all) in by_filter.clone() {
+            // The main exposure's lights, and each short exposure's. With
+            // none of the main ones left (none registered), the longest
+            // short ones take their place.
+            let mut tiers: Vec<(Option<f64>, Vec<usize>)> = Vec::new();
+            for &k in &all {
+                let e = f.lights[k].short;
+                match tiers.iter_mut().find(|t| t.0 == e) {
+                    Some(t) => t.1.push(k),
+                    None => tiers.push((e, vec![k])),
+                }
+            }
+            tiers.sort_by(|a, b| b.0.unwrap_or(f64::INFINITY).total_cmp(&a.0.unwrap_or(f64::INFINITY)));
+            let ids = tiers.remove(0).1;
             let clash = sources[&name].len() > 1 && sources[&name].iter().any(|o| o != &front && frames_by_front[o.as_str()] >= frames_by_front[front.as_str()]);
             let filter = if clash { format!("{name} {front}") } else { name };
             let score = |k: usize| {
                 let l = &f.lights[k];
                 t.metrics.get(&l.frame).map(|m| register::reference_score(m.n_stars, m.fwhm, m.ecc, t.report_for(l.frame).and_then(|r| r.transparency.as_ref()).map(|x| x.value))).unwrap_or(0.0)
             };
-            let best = ids.iter().position(|&k| f.lights[k].frame == f.reference).unwrap_or_else(|| (0..ids.len()).max_by(|&a, &b| score(ids[a]).total_cmp(&score(ids[b]))).unwrap_or(0));
-            let rl = &f.lights[ids[best]];
-            let stars: Vec<(f32, f32)> = t
-                .metrics
-                .get(&rl.frame)
-                .map(|m| {
-                    m.stars
-                        .iter()
-                        .filter(|s| s.flags == 0)
-                        .map(|s| {
-                            let (x, y) = rl.reg.to_ref.apply(s.x as f64, s.y as f64);
-                            (x as f32, y as f32)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let best_of = |ids: &[usize]| (0..ids.len()).max_by(|&a, &b| score(ids[a]).total_cmp(&score(ids[b]))).unwrap_or(0);
+            let best = ids.iter().position(|&k| f.lights[k].frame == f.reference).unwrap_or_else(|| best_of(&ids));
+            let stars_of = |rl: &LightItem| -> Vec<(f32, f32)> {
+                t.metrics
+                    .get(&rl.frame)
+                    .map(|m| {
+                        m.stars
+                            .iter()
+                            .filter(|s| s.flags == 0)
+                            .map(|s| {
+                                let (x, y) = rl.reg.to_ref.apply(s.x as f64, s.y as f64);
+                                (x as f32, y as f32)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let stars = stars_of(&f.lights[ids[best]]);
             let name = if filter.is_empty() { "nofilter".to_string() } else { filter.clone() };
             let out = out.join("integrated").join(safe_name(&f.object)).join(format!("masterLight_{}_{}.xisf", safe_name(&f.object), name));
-            stacks.push(StackPlan { object: f.object.clone(), filter: filter.clone(), field: fi, lights: ids, reference: best, stars, out, channel, also });
+            let shorts = tiers
+                .into_iter()
+                .map(|(e, lights)| {
+                    let exptime = e.unwrap_or(0.0);
+                    let reference = best_of(&lights);
+                    let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    ShortPlan { exptime, reference, stars: stars_of(&f.lights[lights[reference]]), out: out.with_file_name(format!("{stem}_{exptime}s.xisf")), lights }
+                })
+                .collect();
+            stacks.push(StackPlan { object: f.object.clone(), filter: filter.clone(), field: fi, lights: ids, reference: best, stars, out, channel, also, shorts });
         }
     }
     stacks
@@ -974,7 +1050,13 @@ fn stack_sig(plan: &Plan, st: &StackPlan, settings_sig: &str) -> Option<(String,
     let inputs = st.inputs(field);
     let present: Vec<usize> = (0..inputs.len()).filter(|&i| inputs[i].1.is_file()).collect();
     let reference = present.iter().position(|&i| i == st.reference)?;
-    let sig = format!("v{INTEGRATION_VERSION}|{settings_sig}|{}", present.iter().map(|&i| file_sig(&inputs[i].1)).collect::<Vec<_>>().join("|"));
+    let mut sig = format!("v{INTEGRATION_VERSION}|{settings_sig}|{}", present.iter().map(|&i| file_sig(&inputs[i].1)).collect::<Vec<_>>().join("|"));
+    for s in &st.shorts {
+        sig += &format!("|short v{HDR_VERSION} {}", s.exptime);
+        for (_, p) in st.short_inputs(s, field).iter().filter(|i| i.1.is_file()) {
+            sig += &format!("|{}", file_sig(p));
+        }
+    }
     Some((sig, present, reference))
 }
 
@@ -1011,7 +1093,7 @@ pub fn pending(plan: &Plan) -> Pending {
         .stacks
         .iter()
         .filter(|st| {
-            st.lights.iter().any(|&i| todo.contains(&(st.field, i)))
+            st.lights.iter().chain(st.shorts.iter().flat_map(|s| &s.lights)).any(|&i| todo.contains(&(st.field, i)))
                 || !st.out.is_file()
                 || stack_sig(plan, st, &combine_sig).is_none_or(|(sig, _, _)| manifest.products.get(&crate::paths::key(&st.out)) != Some(&sig))
         })
@@ -1281,7 +1363,6 @@ fn integrate_all(plan: &Plan, manifest: &mut Manifest, rep: &mut RunReport, prog
         }
         let field = &plan.fields[st.field];
         let label = format!("{} · {}", st.object, if st.filter.is_empty() { "no filter" } else { &st.filter });
-        let lights: Vec<&LightItem> = st.lights.iter().map(|&i| &field.lights[i]).collect();
         // Only lights whose registered frame exists (a failed light is left out).
         let Some((sig, present, reference)) = stack_sig(plan, st, &settings_sig) else {
             rep.integration_failed += 1;
@@ -1301,22 +1382,36 @@ fn integrate_all(plan: &Plan, manifest: &mut Manifest, rep: &mut RunReport, prog
             continue;
         }
         let all = st.inputs(field);
-        let inputs: Vec<combine::Input> = present
-            .iter()
-            .map(|&i| {
-                let (k, ref path) = all[i];
-                let l = lights[k];
+        let input = |l: &LightItem, path: &PathBuf| {
                 let mut name = l.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 if st.also.is_some() {
                     name = format!("{name} ({})", crate::meta::read_meta(path).ok().and_then(|m| m.filter).unwrap_or_default());
                 }
                 combine::Input { path: path.clone(), name, exptime: l.exptime, fwhm: l.fwhm, night: l.night, grade: l.grade }
-            })
-            .collect();
+        };
+        let inputs: Vec<combine::Input> = present.iter().map(|&i| input(&field.lights[st.lights[all[i].0]], &all[i].1)).collect();
         let extra = crate::meta::read_meta(&all[present[reference]].1).map(|m| m.header).unwrap_or_default();
         let mut extra = extra;
         extra.cards.retain(|c| !matches!(c.key.as_str(), "CRUX-REF" | "CRUX-RMS" | "CRUX-MAT" | "CRUX-HOT" | "PEDESTAL"));
-        let r = combine::integrate(&inputs, reference, &st.stars, &plan.settings.combine, &st.object, &st.filter, &st.out, &extra, &|step| progress(Event::Integrate { index: k + 1, total, label: label.clone(), step }), cancel);
+        // Short exposures: each registered frame there is.
+        let shorts: Vec<(&ShortPlan, Vec<combine::Input>, usize)> = st
+            .shorts
+            .iter()
+            .filter_map(|s| {
+                let v: Vec<(usize, PathBuf)> = st.short_inputs(s, field).into_iter().filter(|i| i.1.is_file()).collect();
+                let reference = v.iter().position(|i| i.0 == s.reference).unwrap_or(0);
+                (!v.is_empty()).then(|| (s, v.iter().map(|(k, p)| input(&field.lights[s.lights[*k]], p)).collect(), reference))
+            })
+            .collect();
+        let step = |step| progress(Event::Integrate { index: k + 1, total, label: label.clone(), step });
+        let mut clipped = Vec::new();
+        let r = combine::integrate_clipped(&inputs, reference, &st.stars, &plan.settings.combine, &st.object, &st.filter, &st.out, &extra, (!shorts.is_empty()).then_some(&mut clipped), &step, cancel).and_then(|r| {
+            if shorts.is_empty() {
+                Ok(r)
+            } else {
+                add_shorts(st, r, clipped, &shorts, &plan.settings.combine, &extra, &step, cancel)
+            }
+        });
         match r {
             Ok(r) => {
                 manifest.products.insert(key.clone(), sig);
@@ -1342,6 +1437,39 @@ fn integrate_all(plan: &Plan, manifest: &mut Manifest, rep: &mut RunReport, prog
         }
     }
     Ok(())
+}
+
+/// Stack each short exposure and put it where the master just written to
+/// `st.out` is burnt out (`hdr`). Returns the master's report, with what
+/// became of them.
+#[allow(clippy::too_many_arguments)]
+fn add_shorts(st: &StackPlan, mut r: combine::Report, mut clipped: Vec<bool>, shorts: &[(&ShortPlan, Vec<combine::Input>, usize)], settings: &combine::Settings, extra: &Header, step: &(dyn Fn(combine::Step) + Sync), cancel: &AtomicBool) -> Result<combine::Report> {
+    let (mut master, mut hdr) = super::read_with_header(&st.out)?;
+    let mut clip = r.clip_level();
+    for (s, inputs, reference) in shorts {
+        let mut short_clipped = Vec::new();
+        let sr = combine::integrate_clipped(inputs, *reference, &s.stars, settings, &st.object, &st.filter, &s.out, extra, Some(&mut short_clipped), step, cancel)?;
+        let mut rep = super::hdr::ShortReport { exptime: s.exptime, frames: inputs.len(), names: inputs.iter().map(|i| i.name.clone()).collect(), out: s.out.clone(), ..Default::default() };
+        let short = crate::read_image(&s.out)?;
+        match super::hdr::merge(&mut master, &mut clipped, clip, &short, &short_clipped) {
+            Ok((f, pixels)) => {
+                rep.merged = true;
+                rep.ratio = f.ratio;
+                rep.drift = f.drift;
+                rep.pixels = pixels;
+                clip = super::hdr::next_clip(&f, sr.clip_level());
+                combine::set(&mut hdr, "CRUX-HDR", &format!("{} x {} s", inputs.len(), s.exptime), "Short subs where the long ones are burnt out");
+            }
+            Err(why) => rep.why = why,
+        }
+        r.shorts.push(rep);
+    }
+    if r.merged() {
+        r.headroom = super::hdr::make_room(&mut master.data);
+        combine::set(&mut hdr, "CRUX-HRM", &format!("{:.6}", r.headroom), "Master divided by this to fit under 1");
+        combine::write(&st.out, &master, &hdr, None)?;
+    }
+    Ok(r)
 }
 
 /// The master's FITS copy when `[process] fits` is on; the error, if any.

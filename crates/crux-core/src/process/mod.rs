@@ -4,6 +4,7 @@
 
 pub mod calibrate;
 pub mod combine;
+pub mod hdr;
 pub mod integrate;
 pub mod job;
 pub mod mosaic;

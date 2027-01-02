@@ -195,7 +195,41 @@ pub struct Report {
     /// Pixels with data clipped to [`MIN_DATA`, 1] (after any pedestal).
     pub clamped: u64,
     pub seconds: f64,
+    /// Short exposures of the same field and filter, longest first, and what
+    /// became of them (`hdr`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shorts: Vec<super::hdr::ShortReport>,
+    /// The master was divided by this to make room for the merged short
+    /// exposures' brightest parts (1: as integrated). Noise and levels in
+    /// this report are before that.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub headroom: f64,
 }
+
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
+}
+
+impl Report {
+    /// Short exposures were merged into this master.
+    pub fn merged(&self) -> bool {
+        self.shorts.iter().any(|s| s.merged)
+    }
+
+    /// The master level from which a frame may be clipped, before
+    /// `headroom`: the clearest frame reaches it first.
+    pub fn clip_level(&self) -> f64 {
+        CLIPPED as f64 / self.frames.iter().map(|f| f.signal).fold(1e-9, f64::max)
+    }
+}
+
+/// A registered light's pixel at or above this may be clipped: full scale
+/// less the bias, divided by a flat of up to ~1.2 and blurred by resampling.
+pub const CLIPPED: f32 = 0.75;
 
 /// Progress: frames measured, then strips combined.
 #[derive(Debug, Clone, Copy)]
@@ -568,6 +602,25 @@ pub fn integrate(
     progress: &(dyn Fn(Step) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Report> {
+    integrate_clipped(inputs, reference, stars, s, object, filter, out, extra, None, progress, cancel)
+}
+
+/// `integrate`, also marking in `clipped` every pixel where any frame is at
+/// or above [`CLIPPED`].
+#[allow(clippy::too_many_arguments)]
+pub fn integrate_clipped(
+    inputs: &[Input],
+    reference: usize,
+    stars: &[(f32, f32)],
+    s: &Settings,
+    object: &str,
+    filter: &str,
+    out: &Path,
+    extra: &Header,
+    clipped: Option<&mut Vec<bool>>,
+    progress: &(dyn Fn(Step) + Sync),
+    cancel: &AtomicBool,
+) -> Result<Report> {
     let t0 = std::time::Instant::now();
     let laps = crate::timing::Laps::new(format!("integrate {object} {filter}"));
     let n = inputs.len();
@@ -678,7 +731,9 @@ pub fn integrate(
     let mut map_lo = vec![0f32; w * h];
     let mut map_hi = vec![0f32; w * h];
     let combined = AtomicUsize::new(0);
-    let per_strip: Vec<Result<Vec<(u64, u64, u64)>>> = img
+    let mark = clipped.is_some();
+    #[allow(clippy::type_complexity)]
+    let per_strip: Vec<Result<(Vec<(u64, u64, u64)>, Vec<bool>)>> = img
         .par_chunks_mut(strip * w)
         .zip(map_lo.par_chunks_mut(strip * w))
         .zip(map_hi.par_chunks_mut(strip * w))
@@ -697,6 +752,13 @@ pub fn integrate(
                     Rows::Whole(i) => b.copy_from_slice(&i.data[y0 * w..(y0 + rows) * w]),
                 }
                 bufs.push(b);
+            }
+            let mut clip: Vec<bool> = Vec::new();
+            if mark {
+                clip = vec![false; rows * w];
+                for b in &bufs {
+                    clip.iter_mut().zip(b).for_each(|(c, v)| *c |= *v >= CLIPPED);
+                }
             }
             let mut counts = vec![(0u64, 0u64, 0u64); n];
             let us: Vec<f64> = (0..w).map(|x| (x as f64 + 0.5) / w as f64 * 2.0 - 1.0).collect();
@@ -749,18 +811,24 @@ pub fn integrate(
                 }
             }
             progress(Step::Combine { done: combined.fetch_add(1, Ordering::Relaxed) + 1, total: n_strips });
-            Ok(counts)
+            Ok((counts, clip))
         })
         .collect();
     laps.lap("combined");
     let mut counts = vec![(0u64, 0u64, 0u64); n];
+    let mut marks = Vec::with_capacity(if mark { w * h } else { 0 });
     for r in per_strip {
-        let c = r?;
+        let (c, m) = r?;
+        marks.extend(m);
         for (t, x) in counts.iter_mut().zip(c) {
             t.0 += x.0;
             t.1 += x.1;
             t.2 += x.2;
         }
+    }
+
+    if let Some(c) = clipped {
+        *c = marks;
     }
 
     let (lift, clamped) = keep_positive(&mut img);
@@ -848,15 +916,17 @@ pub fn integrate(
         clamped,
         seconds: t0.elapsed().as_secs_f64(),
         frames,
+        shorts: Vec::new(),
+        headroom: 1.0,
     })
 }
 
-fn set(h: &mut Header, key: &str, value: &str, comment: &str) {
+pub(crate) fn set(h: &mut Header, key: &str, value: &str, comment: &str) {
     h.cards.retain(|c| !c.key.eq_ignore_ascii_case(key));
     h.push(key, value, comment);
 }
 
-fn write(p: &Path, img: &Image, h: &Header, codec: Option<&str>) -> Result<()> {
+pub(crate) fn write(p: &Path, img: &Image, h: &Header, codec: Option<&str>) -> Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
     }

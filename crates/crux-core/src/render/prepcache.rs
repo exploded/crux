@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bump whenever `prepare` produces different results.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 const MAGIC: &[u8; 8] = b"CRUXPREP";
 
 /// Where a target's prepared cache lives.
@@ -94,6 +94,7 @@ struct ChanHead {
     path: PathBuf,
     frames: usize,
     exposure: f64,
+    headroom: Option<f64>,
     raw_proxy: ImgHead,
     proxy: ImgHead,
     stats: StatsHead,
@@ -158,6 +159,7 @@ pub fn save(file: &Path, sig: &str, p: &Prepared) -> Result<()> {
                 path: c.master.path.clone(),
                 frames: c.master.frames,
                 exposure: c.master.exposure,
+                headroom: c.master.headroom,
                 raw_proxy: img_head(&c.raw_proxy),
                 proxy: img_head(&c.proxy),
                 stats: stats_head(&c.stats),
@@ -266,7 +268,7 @@ pub fn load(file: &Path, sig: &str) -> Option<Prepared> {
         };
         channels.push(Channel {
             name: c.name.clone(),
-            master: Master { channel: c.channel.clone(), filter: c.filter.clone(), path: c.path.clone(), frames: c.frames, exposure: c.exposure, original: None, starless: None, noise: st.sky_noise },
+            master: Master { channel: c.channel.clone(), filter: c.filter.clone(), path: c.path.clone(), frames: c.frames, exposure: c.exposure, original: None, starless: None, noise: st.sky_noise, headroom: c.headroom },
             full: None,
             raw_proxy,
             proxy,
@@ -395,7 +397,7 @@ mod tests {
             }
             let p = dir.join(format!("m_{c}.xisf"));
             crate::xisf::write_image(&p, &img, &Header::default(), None).unwrap();
-            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.0 });
+            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.0, headroom: None });
         }
         // As if enhanced, so the original's spread is cached too.
         masters[0].original = Some(masters[0].path.clone());

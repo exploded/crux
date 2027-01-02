@@ -418,7 +418,7 @@ mod tests {
             .collect();
         let master = dir.join("m.xisf");
         crate::xisf::write_image(&master, &Image::from_data(w, h, data), &Header::default(), None).unwrap();
-        let t = Target { object: "Test".into(), masters: vec![super::super::Master { channel: "L".into(), filter: "L".into(), path: master.clone(), frames: 3, exposure: 900.0, original: None, starless: None, noise: 0.0 }] };
+        let t = Target { object: "Test".into(), masters: vec![super::super::Master { channel: "L".into(), filter: "L".into(), path: master.clone(), frames: 3, exposure: 900.0, original: None, starless: None, noise: 0.0, headroom: None }] };
         let s = EnhanceSettings { denoise: true, denoise_amount: 1.0, sharpen: Sharpen::Off, ..Default::default() };
         let e = apply(&t, &dir, &s, &|_| {}, &AtomicBool::new(false)).unwrap();
         let full = crate::read_image(&e.masters[0].path).unwrap();

@@ -740,7 +740,7 @@ pub fn run(cmd: &DevCmd, triage: &dyn Fn(&std::path::Path) -> Result<crux_core::
                 palette::Stretching { neutral_sky: true, black: 0.7, background: 0.10, keep_colour: 0.3, ..Default::default() },
                 palette::Stretching { dark_ref: 0.3, keep_colour: 1.0, clip: 5.0, ..Default::default() },
             ];
-            let fins = [palette::Finishing::default(), palette::Finishing { luminance: 0.8, green: 0.6, saturation: 1.5, detail: 0.0, chroma: 0.0, neutral: 0.0 }, palette::Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0 }];
+            let fins = [palette::Finishing::default(), palette::Finishing { luminance: 0.8, green: 0.6, saturation: 1.5, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: None }, palette::Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: None }];
             for (k, pr) in palette::presets(p.kind, &names).iter().enumerate() {
                 let mut r = Recipe::for_channels(&names);
                 r.stars.mode = render::stars::StarMode::Keep;

@@ -1434,6 +1434,9 @@ Calibration");
             let f = &plan.fields[st.field];
             let secs: f64 = st.lights.iter().map(|&i| f.lights[i].exptime).sum();
             println!("  {} · {}: {} lights, {:.2} h, {}", st.object, st.filter, st.lights.len(), secs / 3600.0, c.rejection_for(st.lights.len()).name());
+            for s in &st.shorts {
+                println!("      and {} × {} for what the long ones burn out", crux_core::group::fmt_exp(s.exptime), s.lights.len());
+            }
         }
     }
     for n in &plan.notes {
@@ -1531,6 +1534,9 @@ fn print_integration(label: &str, r: &crux_core::process::combine::Report) {
     );
     if let Some(w) = worst.filter(|w| w.weight < 0.5) {
         println!("      lowest weight {:.2}: {} (signal {:.2}, noise {:.1} ADU)", w.weight, w.name, w.signal, w.noise);
+    }
+    for s in &r.shorts {
+        println!("      {}", s.line());
     }
     for w in &r.what_ifs {
         println!("      {}: SNR {:+.1}%{}", capital(&w.label), w.snr_change * 100.0, w.fwhm.map(|f| format!(", FWHM {f:.2} px")).unwrap_or_default());

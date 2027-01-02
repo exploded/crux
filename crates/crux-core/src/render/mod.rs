@@ -59,6 +59,10 @@ pub struct Master {
     /// Background noise as integrated, in image units (the integration
     /// report's; 0 if unknown). Kept when enhancing changes `path`.
     pub noise: f64,
+    /// Short exposures were merged into it (`process::hdr`): what it was
+    /// divided by to fit them under 1, so its long exposures' full scale is
+    /// at 1 over this.
+    pub headroom: Option<f64>,
 }
 
 /// A target with its masters, ready for the Image stage.
@@ -98,7 +102,8 @@ pub fn targets(out: &Path) -> Vec<Target> {
             exposure: r.total_exposure,
             original: None,
             starless: None,
-            noise: if r.noise_master.is_finite() && r.noise_master > 0.0 { r.noise_master / 65535.0 } else { 0.0 },
+            noise: if r.noise_master.is_finite() && r.noise_master > 0.0 { r.noise_master / 65535.0 / r.headroom } else { 0.0 },
+            headroom: r.merged().then_some(r.headroom),
         });
     }
     // Mosaics (milestone 14): one target per mosaic, named after it.
@@ -115,6 +120,7 @@ pub fn targets(out: &Path) -> Vec<Target> {
             original: None,
             starless: None,
             noise: 0.0,
+            headroom: r.merged.then_some(r.headroom),
         });
     }
     by.into_iter()
@@ -134,12 +140,25 @@ pub fn targets(out: &Path) -> Vec<Target> {
 pub fn exposure_summary(out: &Path, target: &str) -> Option<String> {
     let reps = crate::process::job::load_integrations(out);
     let mut rows = Vec::new();
+    // Short exposures merged into burnt-out cores: (seconds, sub names).
+    let mut short: Vec<(f64, std::collections::BTreeSet<String>)> = Vec::new();
     for r in reps.values().filter(|r| r.object == target || crate::index::target_of(&r.object) == target) {
+        for s in r.shorts.iter().filter(|s| s.merged) {
+            let names = s.names.iter().cloned();
+            match short.iter_mut().find(|x| x.0 == s.exptime) {
+                Some(x) => x.1.extend(names),
+                None => short.push((s.exptime, names.collect())),
+            }
+        }
         for f in &r.frames {
             rows.push((palette::canonical(&r.filter), f.name.clone(), f.night, f.exptime));
         }
     }
-    summarise_subs(rows)
+    let mut text = summarise_subs(rows)?;
+    for (exp, names) in short {
+        text += &format!(" · {} × {} for the core", names.len(), crate::group::fmt_exp(exp));
+    }
+    Some(text)
 }
 
 /// `exposure_summary` from (channel, light name, night, exposure s) rows.
@@ -237,6 +256,7 @@ pub fn targets_from_masters(dir: &Path, object: &str) -> Vec<Target> {
             original: None,
             starless: None,
             noise,
+            headroom: None,
         });
     }
     if masters.is_empty() {
@@ -724,7 +744,8 @@ pub fn prepare(t: &Target, g: &GradientSettings, st: &stars::StarSettings, keep_
         let mut s: Vec<f32> = refs.iter().copied().filter(|v| *v > palette::ZERO_FLOOR).collect();
         let (_, sigma) = crate::stats::median_sigma_mut(&mut s);
         let proxies: Vec<&[f32]> = channels.iter().map(|c| c.proxy.data.as_slice()).collect();
-        palette::star_gains(&proxies, pw, ph, r, sigma as f64)
+        let full: Vec<f32> = channels.iter().map(|c| 1.0 / c.master.headroom.unwrap_or(1.0) as f32).collect();
+        palette::star_gains(&proxies, &full, pw, ph, r, sigma as f64)
     } else {
         vec![1.0; channels.len()]
     };
@@ -857,6 +878,109 @@ pub struct Split {
     pub neutral: Option<Neutral>,
 }
 
+/// Core detail: how much to hold back each place before the stretch. Made
+/// once from the starless proxy and sampled at each rendered pixel's place
+/// like [`Detail`]. A bright core is many times brighter than the nebula
+/// round it, and the stretch shows everything above a few times the
+/// nebula's level as white; lowering the core's smooth brightness there,
+/// by one factor for every channel, keeps its fine structure and colour.
+pub struct Cores {
+    /// Natural log of the factor (0 = untouched).
+    map: Detail,
+    /// Per channel: the level the factor counts from.
+    dark: Vec<f32>,
+}
+
+/// Core detail without a setting of its own, for targets with short
+/// exposures merged in.
+pub const DEFAULT_CORES: f64 = 0.5;
+/// The displayed brightness from which cores are held back, and half the
+/// width (natural log) over which that comes in.
+const CORES_FROM: f64 = 0.6;
+const CORES_KNEE: f32 = 0.5;
+/// The smoothing that tells structure from overall brightness: its radius
+/// (a fraction of the frame's width) and the brightness step (natural log)
+/// above which an edge counts as overall brightness.
+const CORES_RADIUS: f32 = 0.01;
+const CORES_EDGE: f32 = 0.3;
+
+impl Cores {
+    #[inline]
+    fn factor(&self, x: usize, y: usize) -> f32 {
+        let g = self.map.at(x, y);
+        if g < 0.0 { g.exp() } else { 1.0 }
+    }
+
+    /// One channel's planes held back, `s` being the first pixel's index in
+    /// a render `w` wide.
+    fn hold(&self, k: usize, plane: &[f32], s: usize, w: usize) -> Vec<f32> {
+        plane
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let f = self.factor((s + i) % w, (s + i) / w);
+                if f < 1.0 && *v > self.dark[k] { self.dark[k] + (v - self.dark[k]) * f } else { *v }
+            })
+            .collect()
+    }
+}
+
+/// How strong Core detail is for this recipe: its own setting, else on
+/// where short exposures were merged in.
+pub fn cores_amount(p: &Prepared, r: &Recipe) -> f64 {
+    let auto = if p.channels.iter().any(|c| c.master.headroom.is_some()) { DEFAULT_CORES } else { 0.0 };
+    r.finish.cores.unwrap_or(auto).clamp(0.0, 1.0)
+}
+
+/// An edge-preserving blur (the guided filter of He et al., guided by the
+/// image itself): flat areas are averaged over `sigma`, steps well above
+/// `edge` are kept.
+fn smooth_keeping_edges(a: &[f32], w: usize, h: usize, sigma: f32, edge: f32) -> Vec<f32> {
+    let sq: Vec<f32> = a.iter().map(|v| v * v).collect();
+    let (mean, mean2) = rayon::join(|| gauss3(a, w, h, sigma), || gauss3(&sq, w, h, sigma));
+    let k: Vec<f32> = mean.iter().zip(&mean2).map(|(m, s)| { let v = (s - m * m).max(0.0); v / (v + edge * edge) }).collect();
+    let c: Vec<f32> = mean.iter().zip(&k).map(|(m, k)| m * (1.0 - k)).collect();
+    let (k, c) = rayon::join(|| gauss3(&k, w, h, sigma), || gauss3(&c, w, h, sigma));
+    a.iter().zip(k.iter().zip(&c)).map(|(v, (k, c))| k * v + c).collect()
+}
+
+/// Each channel's starless dark level (1st percentile).
+fn dark_levels(p: &Prepared) -> Vec<f32> {
+    p.channels.iter().map(|c| c.stats_starless.as_ref().map_or(0.0, |s| palette::quantile_of_sorted(&s.sorted, 0.01) as f32)).collect()
+}
+
+/// The map for a recipe (None when off, when nothing is bright enough, or
+/// without a starless proxy).
+fn cores_of(p: &Prepared, r: &Recipe, frame: Frame) -> Option<Cores> {
+    let amount = cores_amount(p, r) as f32;
+    if amount <= 0.0 || !r.stretch.linear {
+        return None;
+    }
+    let sp: Vec<&[f32]> = p.channels.iter().map(|c| c.starless_proxy.as_ref().map(|i| i.data.as_slice())).collect::<Option<_>>()?;
+    let first = p.channels[0].starless_proxy.as_ref()?;
+    let (mw, mh) = (first.width, first.height);
+    let coef = &coefficients_starless(p, r).unwrap_or_else(|| coefficients(p, r));
+    // The brightness the stretch shows at CORES_FROM: mtf's inverse is mtf
+    // with the balance turned round.
+    let from = palette::mtf(1.0 - coef.m[0], CORES_FROM).max(1.0e-9) as f32;
+    // Far below it, brightness makes no difference; nor do empty pixels.
+    let low = from * 0.05;
+    let b: Vec<f32> = palette::linear_brightness(&sp, coef).iter().map(|x| (x.max(low) / from).ln()).collect();
+    if b.iter().all(|v| *v <= -CORES_KNEE) {
+        return None;
+    }
+    let base = smooth_keeping_edges(&b, mw, mh, (CORES_RADIUS * mw as f32).max(1.0), CORES_EDGE);
+    let map: Vec<f32> = base
+        .iter()
+        .map(|u| {
+            let over = if *u <= -CORES_KNEE { 0.0 } else if *u >= CORES_KNEE { *u } else { (u + CORES_KNEE).powi(2) / (4.0 * CORES_KNEE) };
+            -amount * over
+        })
+        .collect();
+    let map = Detail { map, mw, mh, sx: frame.sx, sy: frame.sy, ox: frame.ox, oy: frame.oy, f: p.width as f32 / mw as f32, amount: 1.0 };
+    Some(Cores { map, dark: dark_levels(p) })
+}
+
 /// Nebula detail: a band-pass of the stretched starless brightness, made
 /// once from the proxy (fine noise and the picture's overall shape left
 /// out) and sampled at each rendered pixel's place in the full frame, so
@@ -875,6 +999,11 @@ pub struct Detail {
 }
 
 impl Detail {
+    /// The same map placed for another render (empty: fill `map`).
+    fn over(&self, fr: Frame) -> Detail {
+        Detail { map: Vec::new(), mw: self.mw, mh: self.mh, sx: fr.sx, sy: fr.sy, ox: fr.ox, oy: fr.oy, f: self.f, amount: self.amount }
+    }
+
     #[inline]
     fn at(&self, x: usize, y: usize) -> f32 {
         let mx = ((self.ox + (x as f32 + 0.5) * self.sx) / self.f - 0.5).clamp(0.0, (self.mw - 1) as f32);
@@ -1141,7 +1270,7 @@ fn chroma_of(p: &Prepared, r: &Recipe, coef: &palette::Coef, frame: Frame) -> Op
 
 /// The detail map for a recipe (None when off, or without a starless
 /// proxy).
-fn detail_of(p: &Prepared, r: &Recipe, coef: &palette::Coef, frame: Frame) -> Option<Detail> {
+fn detail_of(p: &Prepared, r: &Recipe, coef: &palette::Coef, cores: Option<&Cores>, frame: Frame) -> Option<Detail> {
     if r.finish.detail <= 0.0 {
         return None;
     }
@@ -1149,6 +1278,12 @@ fn detail_of(p: &Prepared, r: &Recipe, coef: &palette::Coef, frame: Frame) -> Op
     let first = p.channels[0].starless_proxy.as_ref()?;
     let (mw, mh) = (first.width, first.height);
     let n = mw * mh;
+    // Cores held back as the render does, at the proxy's own pixels.
+    let held: Option<Vec<Vec<f32>>> = cores.map(|c| {
+        let c = Cores { map: Detail { map: c.map.map.clone(), ..c.map.over(Frame::whole(p, mw, mh)) }, dark: c.dark.clone() };
+        sp.iter().enumerate().map(|(k, v)| c.hold(k, v, 0, mw)).collect()
+    });
+    let sp: Vec<&[f32]> = held.as_ref().map_or(sp, |h| h.iter().map(|v| v.as_slice()).collect());
     let (mut rr, mut gg, mut bb) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
     palette::process_par(&sp, coef, &mut rr, &mut gg, &mut bb);
     let l: Vec<f32> = (0..n).map(|i| (rr[i] + gg[i] + bb[i]) / 3.0).collect();
@@ -1180,9 +1315,9 @@ fn layer_sigma(full: &[f32], bare: &[f32]) -> f32 {
 /// The separate stretch's constants, with the floor measured on `planes`
 /// and `bare` (the render's own resolution, or a 1:1 crop standing in for
 /// full size).
-fn split_of(p: &Prepared, r: &Recipe, planes: &[&[f32]], bare: &[&[f32]], frame: Frame) -> Option<Split> {
+fn split_of(p: &Prepared, r: &Recipe, planes: &[&[f32]], bare: &[&[f32]], cores: Option<&Cores>, frame: Frame) -> Option<Split> {
     let coef = coefficients_starless(p, r)?;
-    let detail = detail_of(p, r, &coef, frame);
+    let detail = detail_of(p, r, &coef, cores, frame);
     let chroma = chroma_of(p, r, &coef, frame);
     let neutral = neutral_of(p, r, &coef, frame);
     let names = p.names();
@@ -1209,8 +1344,7 @@ fn split_of(p: &Prepared, r: &Recipe, planes: &[&[f32]], bare: &[&[f32]], frame:
             own + (cut - STAR_FLOOR_SIGMAS).max(0.0) * noise
         })
         .collect();
-    let dark = p.channels.iter().map(|c| c.stats_starless.as_ref().map_or(0.0, |s| palette::quantile_of_sorted(&s.sorted, 0.01) as f32)).collect();
-    Some(Split { coef, curve, floor, dark, detail, chroma, neutral })
+    Some(Split { coef, curve, floor, dark: dark_levels(p), detail, chroma, neutral })
 }
 
 /// Star colour constants.
@@ -1238,8 +1372,18 @@ fn colour(p: &Prepared, r: &Recipe) -> Option<stars::Colour> {
 /// Render planes; with `bare` (the same planes without stars) and a
 /// colour, the starless mix plus naturally coloured stars: recoloured in
 /// place, or with `split` the starless image finished on its own and the
-/// star layer screened on.
-fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize, coef: &palette::Coef, col: Option<(&stars::Colour, &stars::Paint)>, split: Option<&Split>) -> Rgb {
+/// star layer screened on. `cores` holds bright cores back before any
+/// stretch.
+#[allow(clippy::too_many_arguments)]
+fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize, coef: &palette::Coef, col: Option<(&stars::Colour, &stars::Paint)>, split: Option<&Split>, cores: Option<&Cores>) -> Rgb {
+    // The palette over some rows, cores held back.
+    let mix = |ch: &[&[f32]], coef: &palette::Coef, s: usize, r: &mut [f32], g: &mut [f32], b: &mut [f32]| match cores {
+        Some(c) => {
+            let held: Vec<Vec<f32>> = ch.iter().enumerate().map(|(k, v)| c.hold(k, v, s, w)).collect();
+            palette::process(&held.iter().map(|v| v.as_slice()).collect::<Vec<_>>(), coef, r, g, b)
+        }
+        None => palette::process(ch, coef, r, g, b),
+    };
     use rayon::prelude::*;
     let n = w * h;
     let (mut r, mut g, mut b) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
@@ -1256,8 +1400,8 @@ fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize,
                 // The original under its own stretch gives the colour of
                 // light no measured star explains.
                 let (mut fr, mut fg, mut fb) = (vec![0f32; len], vec![0f32; len], vec![0f32; len]);
-                palette::process(&ch, coef, &mut fr, &mut fg, &mut fb);
-                palette::process(&bc, &sp.coef, rr, gg, bb);
+                mix(&ch, coef, s, &mut fr, &mut fg, &mut fb);
+                mix(&bc, &sp.coef, s, rr, gg, bb);
                 if let Some(nt) = &sp.neutral {
                     for i in 0..len {
                         let o = nt.apply((s + i) % w, (s + i) / w, [rr[i], gg[i], bb[i]]);
@@ -1283,16 +1427,19 @@ fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize,
                     }
                 }
                 for i in 0..len {
+                    // Star light in a held-back core is held back with what
+                    // it lies on, or halos would come out as white discs.
+                    let hold = cores.map_or(1.0, |c| c.factor((s + i) % w, (s + i) / w));
                     let light = |k: usize| {
                         let v = ch[k][i];
                         if v <= palette::ZERO_FLOOR {
                             0.0
                         } else {
                             let b = bc[k][i];
-                            (v - b - sp.floor[k] - STAR_FLOOR_SHARE * (b - sp.dark[k]).max(0.0)).max(0.0)
+                            hold * (v - b - sp.floor[k] - STAR_FLOOR_SHARE * (b - sp.dark[k]).max(0.0)).max(0.0)
                         }
                     };
-                    let under = |k: usize| (bc[k][i] - sp.dark[k]).max(0.0);
+                    let under = |k: usize| hold * (bc[k][i] - sp.dark[k]).max(0.0);
                     let star = |k: usize| pt.flux[k][s + i];
                     let o = stars::screen([rr[i], gg[i], bb[i]], &light, &under, &star, pt.confidence[s + i], [fr[i], fg[i], fb[i]], c, &sp.curve);
                     rr[i] = o[0];
@@ -1304,8 +1451,8 @@ fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize,
                 let bc: Vec<&[f32]> = bare.iter().map(|p| &p[s..e]).collect();
                 let len = e - s;
                 let (mut fr, mut fg, mut fb) = (vec![0f32; len], vec![0f32; len], vec![0f32; len]);
-                palette::process(&ch, coef, &mut fr, &mut fg, &mut fb);
-                palette::process(&bc, coef, rr, gg, bb);
+                mix(&ch, coef, s, &mut fr, &mut fg, &mut fb);
+                mix(&bc, coef, s, rr, gg, bb);
                 for i in 0..len {
                     let lin = |k: usize| pt.flux[k][s + i];
                     let o = stars::combine([fr[i], fg[i], fb[i]], [rr[i], gg[i], bb[i]], &lin, pt.confidence[s + i], c);
@@ -1314,7 +1461,7 @@ fn render_planes(planes: &[&[f32]], bare: Option<&[&[f32]]>, w: usize, h: usize,
                     bb[i] = o[2];
                 }
             }
-            _ => palette::process(&ch, coef, rr, gg, bb),
+            _ => mix(&ch, coef, s, rr, gg, bb),
         }
     });
     Rgb { width: w, height: h, r, g, b }
@@ -1327,8 +1474,9 @@ pub fn render_proxy(p: &Prepared, r: &Recipe) -> Rgb {
     let planes: Vec<&[f32]> = p.channels.iter().map(|c| c.proxy.data.as_slice()).collect();
     let col = colour(p, r);
     let bare: Option<Vec<&[f32]>> = col.as_ref().and_then(|_| p.channels.iter().map(|c| c.starless_proxy.as_ref().map(|i| i.data.as_slice())).collect());
-    let split = bare.as_ref().and_then(|b| split_of(p, r, &planes, b, Frame::whole(p, w, h)));
-    render_planes(&planes, bare.as_deref(), w, h, &coef, col.as_ref().zip(p.paint_proxy.as_ref()), split.as_ref())
+    let cores = cores_of(p, r, Frame::whole(p, w, h));
+    let split = bare.as_ref().and_then(|b| split_of(p, r, &planes, b, cores.as_ref(), Frame::whole(p, w, h)));
+    render_planes(&planes, bare.as_deref(), w, h, &coef, col.as_ref().zip(p.paint_proxy.as_ref()), split.as_ref(), cores.as_ref())
 }
 
 /// Render the 1:1 crop (`Prepared::crop`).
@@ -1339,8 +1487,9 @@ pub fn render_crop(p: &Prepared, r: &Recipe) -> Rgb {
     let col = colour(p, r);
     let bare: Option<Vec<&[f32]>> = col.as_ref().and_then(|_| p.channels.iter().map(|c| c.crop_starless.as_ref().map(|i| i.data.as_slice())).collect());
     let frame = Frame { sx: 1.0, sy: 1.0, ox: p.crop.0 as f32, oy: p.crop.1 as f32 };
-    let split = bare.as_ref().and_then(|b| split_of(p, r, &planes, b, frame));
-    render_planes(&planes, bare.as_deref(), w, h, &coef, col.as_ref().zip(p.paint_crop.as_ref()), split.as_ref())
+    let cores = cores_of(p, r, frame);
+    let split = bare.as_ref().and_then(|b| split_of(p, r, &planes, b, cores.as_ref(), frame));
+    render_planes(&planes, bare.as_deref(), w, h, &coef, col.as_ref().zip(p.paint_crop.as_ref()), split.as_ref(), cores.as_ref())
 }
 
 /// The starless picture alone (proxy), for showing what the stars sit on.
@@ -1351,7 +1500,9 @@ pub fn render_starless(p: &Prepared, r: &Recipe) -> Option<Rgb> {
     let coef = coefficients_starless(p, r).unwrap_or_else(|| coefficients(p, r));
     let sp: Vec<&[f32]> = p.channels.iter().map(|c| c.starless_proxy.as_ref().map(|i| i.data.as_slice())).collect::<Option<_>>()?;
     let first = p.channels[0].starless_proxy.as_ref()?;
-    Some(render_planes(&sp, None, first.width, first.height, &coef, None, None))
+    let (w, h) = (first.width, first.height);
+    let cores = cores_of(p, r, Frame::whole(p, w, h));
+    Some(render_planes(&sp, None, w, h, &coef, None, None, cores.as_ref()))
 }
 
 /// Render a small tile (preset previews), from the proxy.
@@ -1364,8 +1515,9 @@ pub fn render_tile(p: &Prepared, r: &Recipe, max: usize) -> Rgb {
     let bare: Option<Vec<&[f32]>> = bare_imgs.as_ref().map(|v| v.iter().map(|i| i.data.as_slice()).collect());
     let (tw, th) = (small[0].width, small[0].height);
     let pt = col.as_ref().map(|_| stars::paint(&p.star_info, p.channels.len(), tw, th, tw as f32 / p.width.max(1) as f32, 0.0, 0.0));
-    let split = bare.as_ref().and_then(|b| split_of(p, r, &planes, b, Frame::whole(p, tw, th)));
-    render_planes(&planes, bare.as_deref(), tw, th, &coef, col.as_ref().zip(pt.as_ref()), split.as_ref())
+    let cores = cores_of(p, r, Frame::whole(p, tw, th));
+    let split = bare.as_ref().and_then(|b| split_of(p, r, &planes, b, cores.as_ref(), Frame::whole(p, tw, th)));
+    render_planes(&planes, bare.as_deref(), tw, th, &coef, col.as_ref().zip(pt.as_ref()), split.as_ref(), cores.as_ref())
 }
 
 /// Render at full resolution (needs `prepare(.., keep_full = true)`),
@@ -1380,9 +1532,11 @@ pub fn render_full(p: &Prepared, r: &Recipe) -> Result<Rgb> {
     // pixels.
     let crop: Vec<&[f32]> = p.channels.iter().map(|c| c.crop.data.as_slice()).collect();
     let crop_bare: Option<Vec<&[f32]>> = p.channels.iter().map(|c| c.crop_starless.as_ref().map(|i| i.data.as_slice())).collect();
-    let split = bare.as_ref().and(crop_bare.as_ref()).and_then(|b| split_of(p, r, &crop, b, Frame::whole(p, p.width, p.height)));
+    let whole = Frame::whole(p, p.width, p.height);
+    let cores = cores_of(p, r, whole);
+    let split = bare.as_ref().and(crop_bare.as_ref()).and_then(|b| split_of(p, r, &crop, b, cores.as_ref(), whole));
     laps.lap("coefficients and split");
-    let rgb = render_planes(&planes, bare.as_deref(), p.width, p.height, &coef, col.as_ref().zip(p.paint_full.as_ref()), split.as_ref());
+    let rgb = render_planes(&planes, bare.as_deref(), p.width, p.height, &coef, col.as_ref().zip(p.paint_full.as_ref()), split.as_ref(), cores.as_ref());
     laps.lap("planes");
     // The crop is in the turned picture: cut first (turned back), then turn
     // the smaller result.
@@ -1818,7 +1972,7 @@ mod tests {
         };
         let (orig, a, b) = (write("o.xisf", 1.0e-3), write("a.xisf", 1.0e-4), write("b.xisf", 0.0));
         let sigma = |path: &PathBuf, original: Option<&PathBuf>| {
-            let m = Master { channel: "L".into(), filter: "L".into(), path: path.clone(), original: original.cloned(), frames: 1, exposure: 300.0, starless: None, noise: 0.0 };
+            let m = Master { channel: "L".into(), filter: "L".into(), path: path.clone(), original: original.cloned(), frames: 1, exposure: 300.0, starless: None, noise: 0.0, headroom: None };
             let t = Target { object: "Test".into(), masters: vec![m] };
             let g = GradientSettings { enabled: false, ..Default::default() };
             let p = prepare(&t, &g, &stars::StarSettings::default(), false, &AtomicBool::new(false)).unwrap();
@@ -1928,7 +2082,7 @@ mod tests {
             }
             let p = dir.join(format!("m_{c}.xisf"));
             crate::xisf::write_image(&p, &img, &Header::default(), None).unwrap();
-            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.0 });
+            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.0, headroom: None });
         }
         let t = Target { object: "Test".into(), masters };
         let p = prepare(&t, &GradientSettings::default(), &stars::StarSettings { mode: stars::StarMode::Keep, ..Default::default() }, true, &AtomicBool::new(false)).unwrap();
@@ -1970,6 +2124,63 @@ mod tests {
         assert_eq!(c.clone().rotated(2).rotated(2).r, c.r);
         // No empty edges: nothing to trim.
         assert_eq!(auto_crop(&p), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_detail_holds_the_core_back_and_leaves_the_sky() {
+        let dir = std::env::temp_dir().join(format!("crux-cores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (600, 400);
+        let mut masters = Vec::new();
+        for (c, lvl, seed) in [("H", 1.0f64, 1), ("O", 0.6, 2)] {
+            let mut rng = crate::synth::Rng::new(seed);
+            let mut img = Image::new(w, h);
+            for (i, v) in img.data.iter_mut().enumerate() {
+                let (x, y) = ((i % w) as f64, (i / w) as f64);
+                let d2 = (x - 300.0).powi(2) + (y - 200.0).powi(2);
+                let neb = 0.8 * (-d2 / (2.0 * 40.0f64.powi(2))).exp() * (1.0 + 0.1 * (x / 4.0).sin());
+                *v = (0.002 + lvl * neb + 0.00002 * rng.gauss()) as f32;
+            }
+            let p = dir.join(format!("m_{c}.xisf"));
+            crate::xisf::write_image(&p, &img, &Header::default(), None).unwrap();
+            masters.push(Master { channel: c.into(), filter: c.into(), path: p, frames: 1, exposure: 300.0, original: None, starless: None, noise: 0.00002, headroom: Some(5.0) });
+        }
+        let t = Target { object: "Test".into(), masters };
+        let st = stars::StarSettings { engine: stars::StarEngine::Classic, ..Default::default() };
+        let g = GradientSettings { enabled: false, ..Default::default() };
+        let p = prepare(&t, &g, &st, true, &AtomicBool::new(false)).unwrap();
+        let mut r = Recipe::for_channels(&p.names());
+        r.stars = st;
+        r.gradient = g;
+        // On by itself with short exposures merged in; a set value wins.
+        assert_eq!(cores_amount(&p, &r), DEFAULT_CORES);
+        r.finish.cores = Some(0.0);
+        let off = render_full(&p, &r).unwrap();
+        r.finish.cores = Some(0.8);
+        let on = render_full(&p, &r).unwrap();
+        assert_eq!(on.r, render_proxy(&p, &r).r, "the preview agrees");
+        let lum = |p: &Rgb, x: usize, y: usize| (p.r[y * w + x] + p.g[y * w + x] + p.b[y * w + x]) / 3.0;
+        // The core comes down from white and shows its ripple better.
+        let ripple = |p: &Rgb| {
+            let v: Vec<f32> = (285..315).map(|x| lum(p, x, 200)).collect();
+            (v.iter().cloned().fold(0.0, f32::max), v.iter().cloned().fold(1.0, f32::min))
+        };
+        let ((a1, a0), (b1, b0)) = (ripple(&off), ripple(&on));
+        assert!(b1 < a1 - 0.05, "{a1} → {b1}");
+        assert!(b1 - b0 > 2.0 * (a1 - a0), "{} → {}", a1 - a0, b1 - b0);
+        // The sky is the same to the last bit.
+        for (x, y) in [(20, 20), (560, 30), (40, 370), (300, 20)] {
+            let i = y * w + x;
+            assert_eq!((on.r[i], on.g[i], on.b[i]), (off.r[i], off.g[i], off.b[i]));
+        }
+        // Stars as mixed (the earlier stages' preview) has it too.
+        let mut k = r.clone();
+        k.stars.mode = stars::StarMode::Keep;
+        let held = lum(&render_proxy(&p, &k), 300, 200);
+        k.finish.cores = Some(0.0);
+        assert!(held < lum(&render_proxy(&p, &k), 300, 200) - 0.05);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

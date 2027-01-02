@@ -112,7 +112,8 @@ impl Recipe {
             self.stretch = s.clone();
         }
         if let Some(f) = &p.finish {
-            self.finish = f.clone();
+            // Core detail answers to the data, not the palette.
+            self.finish = Finishing { cores: self.finish.cores, ..f.clone() };
         }
     }
 

@@ -264,11 +264,16 @@ pub struct Finishing {
     /// faint sky), fading out towards the nebula (stars stretched
     /// separately, narrowband only).
     pub neutral: f64,
+    /// Core detail, 0–1: holds a bright core back before the stretch, its
+    /// fine structure and colour kept (needs the starless image).
+    /// Unset: on for targets with short exposures merged in, else off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cores: Option<f64>,
 }
 
 impl Default for Finishing {
     fn default() -> Self {
-        Finishing { luminance: 0.5, green: 0.0, saturation: 1.3, detail: 0.0, chroma: 0.0, neutral: 1.0 }
+        Finishing { luminance: 0.5, green: 0.0, saturation: 1.3, detail: 0.0, chroma: 0.0, neutral: 1.0, cores: None }
     }
 }
 
@@ -351,7 +356,7 @@ pub fn presets(kind: Kind, channels: &[String]) -> Vec<Preset> {
             let rgb = vec![("R", [1.0, 0.0, 0.0]), ("G", [0.0, 1.0, 0.0]), ("B", [0.0, 0.0, 1.0])];
             let has_h = channels.iter().any(|c| c == "H");
             let has_l = channels.iter().any(|c| c == "L");
-            let fin = |lum: f64, sat: f64| Some(Finishing { luminance: lum, green: 0.0, saturation: sat, detail: 0.0, chroma: 0.0, neutral: 0.0 });
+            let fin = |lum: f64, sat: f64| Some(Finishing { luminance: lum, green: 0.0, saturation: sat, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: None });
             let rgb_preset = |name, stretch, finish| Preset { name, weights: rgb.clone(), balance: Balance::Stars, stretch, finish };
             let mut v = if has_l {
                 vec![rgb_preset("Natural", None, fin(0.8, 1.2)), rgb_preset("Vivid", None, fin(0.8, 1.6)), rgb_preset("RGB only", None, fin(0.0, 1.2))]
@@ -388,7 +393,7 @@ pub fn presets(kind: Kind, channels: &[String]) -> Vec<Preset> {
                 _ => "*",
             };
             let st = |bg: f64, black: f64| Some(Stretching { background: bg, black, ..Stretching::default() });
-            let mono = |name, bg, black| Preset { name, weights: vec![(c, [1.0, 1.0, 1.0])], balance: Balance::None, stretch: st(bg, black), finish: Some(Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0 }) };
+            let mono = |name, bg, black| Preset { name, weights: vec![(c, [1.0, 1.0, 1.0])], balance: Balance::None, stretch: st(bg, black), finish: Some(Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: None }) };
             vec![mono("Natural", 0.15, 0.0), mono("Gentle", 0.10, 0.0), mono("Strong", 0.25, 0.0), mono("Black sky", 0.12, 0.6)]
         }
     }
@@ -578,6 +583,24 @@ pub fn coefficients(channels: &[String], stats: &[&Stats], star_gain: Option<&[f
     }
 }
 
+/// The mix's brightness before the stretch: the mean of red, green and blue
+/// above the black point.
+pub fn linear_brightness(ch: &[&[f32]], coef: &Coef) -> Vec<f32> {
+    use rayon::prelude::*;
+    let n = ch.first().map_or(0, |c| c.len());
+    (0..n)
+        .into_par_iter()
+        .map(|p| {
+            let mut s = 0.0;
+            for c in 0..3 {
+                let v = ch.iter().zip(&coef.a[c]).fold(coef.k[c], |v, (x, a)| v + a * x[p] as f64);
+                s += (v - coef.bp[c]) / (1.0 - coef.bp[c]);
+            }
+            (s / 3.0) as f32
+        })
+        .collect()
+}
+
 /// `process` over blocks of pixels in parallel (each pixel is independent,
 /// so the result is the same).
 pub fn process_par(ch: &[&[f32]], coef: &Coef, out_r: &mut [f32], out_g: &mut [f32], out_b: &mut [f32]) {
@@ -674,12 +697,13 @@ pub fn process(ch: &[&[f32]], coef: &Coef, out_r: &mut [f32], out_g: &mut [f32],
 /// Star colour balance: each channel's gain so the median star has the
 /// reference channel's flux. Stars are local maxima of the reference
 /// (proxy resolution) well above the noise and below saturation in every
-/// channel; flux is a 5×5 sum less the median of the ring 4–6 px out.
-pub fn star_gains(proxies: &[&[f32]], w: usize, h: usize, r: usize, sigma: f64) -> Vec<f64> {
+/// channel (`full`: its full scale, under 1 where short exposures were
+/// merged in); flux is a 5×5 sum less the median of the ring 4–6 px out.
+pub fn star_gains(proxies: &[&[f32]], full: &[f32], w: usize, h: usize, r: usize, sigma: f64) -> Vec<f64> {
     let n = proxies.len();
     let rf = proxies[r];
     let mut ratios: Vec<Vec<f64>> = vec![Vec::new(); n];
-    let flux = |img: &[f32], x: usize, y: usize| -> Option<f64> {
+    let flux = |img: &[f32], full: f32, x: usize, y: usize| -> Option<f64> {
         let mut ring = Vec::with_capacity(80);
         for dy in -6i64..=6 {
             for dx in -6i64..=6 {
@@ -695,7 +719,7 @@ pub fn star_gains(proxies: &[&[f32]], w: usize, h: usize, r: usize, sigma: f64) 
         for dy in -2i64..=2 {
             for dx in -2i64..=2 {
                 let v = img[(y as i64 + dy) as usize * w + (x as i64 + dx) as usize];
-                if v >= 0.98 {
+                if v >= 0.98 * full {
                     return None;
                 }
                 s += v as f64 - bg;
@@ -719,11 +743,11 @@ pub fn star_gains(proxies: &[&[f32]], w: usize, h: usize, r: usize, sigma: f64) 
             if !is_max {
                 continue;
             }
-            let Some(fr) = flux(rf, x, y) else { continue };
+            let Some(fr) = flux(rf, full[r], x, y) else { continue };
             if fr < 50.0 * sigma {
                 continue;
             }
-            let fl: Vec<Option<f64>> = proxies.iter().map(|p| flux(p, x, y)).collect();
+            let fl: Vec<Option<f64>> = proxies.iter().zip(full).map(|(p, f)| flux(p, *f, x, y)).collect();
             if fl.iter().any(|f| f.is_none_or(|v| v <= 0.0)) {
                 continue;
             }
@@ -791,7 +815,7 @@ mod tests {
         let px: Vec<f32> = (0..4000).map(|i| 0.01 + 0.5 * (i as f32 / 4000.0).powi(3)).collect();
         let s = Stats::measure(&px, &px);
         let mix = Mix { preset: String::new(), balance: Balance::None, weights: [("H".to_string(), [1.0, 0.6, 0.3])].into_iter().collect() };
-        let fin = Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0 };
+        let fin = Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: None };
         let run = |h: f64| {
             let st = Stretching { highlights: h, background: 0.15, ..Default::default() };
             let c = coefficients(&ch, &[&s], None, &mix, &st, &fin);
@@ -833,7 +857,7 @@ mod tests {
         };
         let stats = vec![mk(0.02, 0.02), mk(0.01, 0.003), mk(0.015, 0.002)];
         let st = Stretching { keep_colour: 0.0, ..Default::default() };
-        let fin = Finishing { luminance: 0.0, green: 0.0, saturation: 1.3, detail: 0.0, chroma: 0.0, neutral: 0.0 };
+        let fin = Finishing { luminance: 0.0, green: 0.0, saturation: 1.3, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: None };
         for pr in presets(Kind::Narrowband, &ch) {
             let mix = mix_of(&pr, &ch);
             let sr: Vec<&Stats> = stats.iter().collect();

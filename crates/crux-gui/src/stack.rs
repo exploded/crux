@@ -450,7 +450,11 @@ fn want_integrate_preview(a: &mut UiState, tx: &Sender<Msg>, ctx: &egui::Context
         .spawn(move || {
             let r = (|| -> anyhow::Result<PreviewImgs> {
                 anyhow::ensure!(st.out.is_file(), "not integrated yet: run the stacking steps");
-                let master = crux_core::read_image(&st.out)?;
+                let mut master = crux_core::read_image(&st.out)?;
+                // Short exposures merged in: back to the long ones' units.
+                if let Some(d) = report.as_ref().map(|r| r.headroom).filter(|d| *d != 1.0) {
+                    master.data.iter_mut().for_each(|v| *v *= d as f32);
+                }
                 let n = report.as_ref().map(|r| r.frames.len()).unwrap_or(st.lights.len());
                 let mut info = Vec::new();
                 if let Some(r) = &report {
@@ -1480,6 +1484,10 @@ fn integrate_card(ui: &mut Ui, a: &mut UiState, p: &Pal, st2: &mut Settings, bas
         ui.checkbox(&mut st2.integrate, "Integrate master lights");
         w::reset(ui, p, &mut st2.integrate, &base.integrate, "default");
     });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut st2.shorts, "Use short exposures for burnt-out cores").on_hover_text("Subs at most a quarter as long as a filter's main ones are stacked on their own, and replace the long stack only where it's burnt out. Off leaves them out.");
+        w::reset(ui, p, &mut st2.shorts, &base.shorts, "default");
+    });
     let c = &mut st2.combine;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Normalisation").font(body(13.0)));
@@ -1542,6 +1550,9 @@ fn integrate_card(ui: &mut Ui, a: &mut UiState, p: &Pal, st2: &mut Settings, bas
     let secs: f64 = stp.lights.iter().map(|&i| field.lights[i].exptime).sum();
     let refname = field.lights[stp.lights[stp.reference]].path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     ui.label(RichText::new(format!("{} lights, {:.2} h; {}; normalised to {}", stp.lights.len(), secs / 3600.0, st2.combine.rejection_for(stp.lights.len()).name(), short_name(&refname))).font(body(12.0)).color(p.muted));
+    for x in &stp.shorts {
+        ui.label(RichText::new(format!("And {} × {} for what the long ones burn out", crux_core::group::fmt_exp(x.exptime), x.lights.len())).font(body(12.0)).color(p.muted));
+    }
     let Some(r) = a.stack.integrations.get(&crux_core::paths::key(&stp.out)).cloned() else {
         ui.label(RichText::new("Not integrated yet: Process builds it after the lights.").font(body(12.0)).color(p.faint));
         return;
@@ -1559,6 +1570,9 @@ fn integrate_card(ui: &mut Ui, a: &mut UiState, p: &Pal, st2: &mut Settings, bas
         ))
         .font(body(13.0)),
     );
+    for x in &r.shorts {
+        ui.label(RichText::new(capital(&x.line())).font(body(13.0)).color(if x.merged { p.good } else { p.warn }));
+    }
     for wi in &r.what_ifs {
         let good = wi.snr_change >= 0.0;
         ui.label(RichText::new(format!("{}: SNR {:+.1}%{}", capital(&wi.label), wi.snr_change * 100.0, wi.fwhm.map(|f| format!(", FWHM {f:.2} px")).unwrap_or_default())).font(body(12.0)).color(if good { p.good } else { p.muted }));

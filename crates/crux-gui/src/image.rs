@@ -461,7 +461,7 @@ fn kept(r: &Recipe) -> Recipe {
 /// The recipe without finishing (Palette stage "after", Finish "before").
 fn unfinished(r: &Recipe) -> Recipe {
     let mut u = r.clone();
-    u.finish = palette::Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0 };
+    u.finish = palette::Finishing { luminance: 0.0, green: 0.0, saturation: 1.0, detail: 0.0, chroma: 0.0, neutral: 0.0, cores: r.finish.cores };
     u
 }
 
@@ -1543,6 +1543,18 @@ fn tiles(ui: &mut Ui, a: &mut UiState, p: &Pal) {
 /// Image-stage sliders: wide enough that one pixel is a small step.
 const SLIDER_WIDTH: f32 = 300.0;
 
+/// Core detail: automatic until moved (on where short exposures were merged
+/// into the masters), back to the base's value or automatic with the reset.
+fn cores_slider(ui: &mut Ui, p: &Pal, r: &mut Recipe, base: &Recipe, base_label: &str, pp: Option<&render::Prepared>) {
+    let amount = |r: &Recipe| pp.map_or(r.finish.cores.unwrap_or(0.0), |pp| render::cores_amount(pp, r));
+    let (was, auto) = (amount(r), amount(base));
+    let mut v = was;
+    slider(ui, p, "Core detail", &mut v, 0.0..=1.0, auto, base_label, true, "Holds a very bright core back before the stretch, so its structure shows instead of white. The sky and faint nebula don't change. On by itself when short exposures were merged into the core.");
+    if v != was {
+        r.finish.cores = if (v - auto).abs() <= 1e-9 { base.finish.cores } else { Some(v) };
+    }
+}
+
 fn slider(ui: &mut Ui, p: &Pal, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, base: f64, base_label: &str, pct: bool, help: &str) {
     slider_d(ui, p, label, v, range, base, base_label, pct, help, 2)
 }
@@ -1946,6 +1958,7 @@ fn settings(ui: &mut Ui, a: &mut UiState, p: &Pal) {
                 slider(ui, p, "Background", &mut r.stretch.background, 0.03..=0.45, base.stretch.background, &base_label, false, "Brightness of the background after the stretch. Lower leaves room to stretch further later (the mixer's default 0.15; STF uses 0.25).");
                 slider(ui, p, "Black level", &mut r.stretch.black, 0.0..=1.0, base.stretch.black, &base_label, true, "Pulls the background towards black without weakening the stretch of the nebula.");
                 slider(ui, p, "Highlights", &mut r.stretch.highlights, 0.0..=1.0, base.stretch.highlights, &base_label, true, "Holds bright nebula back from white, keeping its colour, so cores stay coloured instead of washing out. Stars aren't affected.");
+                cores_slider(ui, p, &mut r, &base, &base_label, pp.as_deref());
             }
             if depth == Depth::Expert {
                 slider(ui, p, "Shadow clip σ", &mut r.stretch.clip, 1.0..=20.0, base.stretch.clip, &base_label, false, "How far below the background the black point sits, in noise sigmas.");

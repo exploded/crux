@@ -668,6 +668,10 @@ pub struct Process {
     /// each integrated master, mosaic and finished image, for programs
     /// that don't read XISF. XISF stays the main output.
     pub fits: bool,
+    /// Subs at most a quarter as long as a filter's main exposure are
+    /// stacked apart and used where the main ones are burnt out (bright
+    /// nebula cores). Off: they're left out.
+    pub short_exposures: bool,
 }
 
 impl Default for Process {
@@ -689,6 +693,7 @@ impl Default for Process {
             weights: "snr".into(),
             rejection: "auto".into(),
             fits: false,
+            short_exposures: true,
         }
     }
 }

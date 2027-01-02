@@ -76,6 +76,13 @@ pub struct Input {
     pub path: PathBuf,
     pub frames: usize,
     pub exposure: f64,
+    /// Short exposures were merged into it (`hdr`): what it was divided by
+    /// to make room for them. None: an ordinary master.
+    #[serde(default)]
+    pub headroom: Option<f64>,
+    /// An ordinary master's level from which it may be clipped.
+    #[serde(default)]
+    pub clip: f64,
 }
 
 /// A target with panels: every filter's masters.
@@ -115,6 +122,8 @@ pub fn groups(out: &Path) -> Vec<Group> {
             path: r.out.clone(),
             frames: r.frames.len(),
             exposure: r.total_exposure,
+            headroom: r.merged().then_some(r.headroom),
+            clip: r.clip_level(),
         });
     }
     by.into_iter()
@@ -897,6 +906,35 @@ fn match_brightness(tiles: &[Option<Tile>], pairs: &Pairs, ratios: &[Option<(f64
     out
 }
 
+/// Where an ordinary panel is burnt out and one with merged short
+/// exposures has data, the ordinary one stands back: blended in, its
+/// clipped level would flatten the core again. `info` per tile: merged,
+/// and the level from which an ordinary one may be clipped.
+fn yield_burnt_out(tiles: &mut [Option<Tile>], info: &[(bool, f64)], bin: usize) {
+    for k in 0..tiles.len() {
+        if info[k].0 || info[k].1 <= 0.0 {
+            continue;
+        }
+        let Some(t) = &tiles[k] else { continue };
+        let mask: Vec<bool> = t.data.iter().map(|v| *v as f64 >= info[k].1).collect();
+        // A core cut by the panel's edge still counts when a good part is in.
+        let Some(area) = super::hdr::large_areas(&mask, t.w, t.h, (super::hdr::MIN_AREA / 4 / (bin * bin)).max(20)) else { continue };
+        let soft = super::hdr::soft_mask(&area, t.w, t.h);
+        let (x0, y0, w) = (t.x0, t.y0, t.w);
+        let covered: Vec<bool> = (0..soft.len()).map(|i| soft[i] > 0.0 && tiles.iter().zip(info).any(|(o, n)| n.0 && o.as_ref().is_some_and(|o| o.at(x0 + i % w, y0 + i / w).is_finite()))).collect();
+        let Some(t) = &mut tiles[k] else { continue };
+        for i in 0..soft.len() {
+            if covered[i] {
+                t.feather[i] *= (1.0 - soft[i]).max(1e-6);
+            }
+        }
+    }
+}
+
+fn one() -> f64 {
+    1.0
+}
+
 // ---------------------------------------------------------------- report
 
 /// JSON has no NaN: serde writes `null`, read back as NaN.
@@ -957,6 +995,12 @@ pub struct Report {
     pub panels: Vec<PanelReport>,
     pub seams: Vec<Seam>,
     pub settings: Settings,
+    /// Short exposures were merged into one of the panels (`hdr`), and what
+    /// the mosaic was divided by to fit them under 1.
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default = "one")]
+    pub headroom: f64,
     /// Total exposure and frames over all panels.
     pub exposure: f64,
     pub frames: usize,
@@ -1083,12 +1127,20 @@ fn assemble_xisf(g: &Group, out: &Path, s: &Settings, cat: &Catalog, force: bool
         let done = AtomicUsize::new(0);
         let n = idx.len();
         progress(Step::Warp { filter: filter.clone(), done: 0, total: n });
-        let tiles: Vec<Option<Tile>> = idx
+        let mut tiles: Vec<Option<Tile>> = idx
             .par_iter()
             .with_max_len(1)
             .map(|&k| {
                 let t = match &solved[k] {
-                    Ok((geo, _)) if !cancel.load(Ordering::Relaxed) => make_tile(&g.inputs[k].path, geo, &canvas, feather_px).ok(),
+                    Ok((geo, _)) if !cancel.load(Ordering::Relaxed) => make_tile(&g.inputs[k].path, geo, &canvas, feather_px).ok().map(|mut t| {
+                        // Back to the units of a master without short
+                        // exposures, like the panels beside it.
+                        if let Some(d) = g.inputs[k].headroom.filter(|d| *d != 1.0) {
+                            t.data.iter_mut().for_each(|v| *v *= d as f32);
+                            t.noise *= d;
+                        }
+                        t
+                    }),
                     _ => None,
                 };
                 progress(Step::Warp { filter: filter.clone(), done: done.fetch_add(1, Ordering::Relaxed) + 1, total: n });
@@ -1177,6 +1229,11 @@ fn assemble_xisf(g: &Group, out: &Path, s: &Settings, cat: &Catalog, force: bool
         // 5. Blend, row by row.
         progress(Step::Blend { filter: filter.clone() });
         let (cw, ch) = (canvas.width, canvas.height);
+        let merged = idx.iter().any(|&k| g.inputs[k].headroom.is_some());
+        if merged {
+            let info: Vec<(bool, f64)> = idx.iter().map(|&k| (g.inputs[k].headroom.is_some(), g.inputs[k].clip)).collect();
+            yield_burnt_out(&mut tiles, &info, canvas.bin);
+        }
         let weight: Vec<f64> = (0..n).map(|k| tiles[k].as_ref().map(|t| 1.0 / (bright[k].scale * t.noise).max(1e-12).powi(2)).unwrap_or(0.0)).collect();
         let wmax = weight.iter().cloned().fold(0.0, f64::max).max(1e-300);
         let mut mosaic = vec![0f32; cw * ch];
@@ -1209,6 +1266,8 @@ fn assemble_xisf(g: &Group, out: &Path, s: &Settings, cat: &Catalog, force: bool
         });
         let noises: Vec<f64> = tiles.iter().map(|t| t.as_ref().map(|t| t.noise).unwrap_or(0.0)).collect();
         drop(tiles);
+        // Brighter than full scale where short exposures were merged.
+        let headroom = if merged { super::hdr::make_room(&mut mosaic) } else { 1.0 };
         // Keep it positive (lifted by the 0.05th percentile if that's below
         // zero), and never 0 where there's data: 0 means empty.
         super::combine::keep_positive(&mut mosaic);
@@ -1294,6 +1353,8 @@ fn assemble_xisf(g: &Group, out: &Path, s: &Settings, cat: &Catalog, force: bool
             panels,
             seams,
             settings: s.clone(),
+            merged,
+            headroom,
             exposure,
             frames,
             seconds: tf.elapsed().as_secs_f64() + solve_secs / filters.len() as f64,
@@ -1323,6 +1384,29 @@ mod tests {
         let mean = w.iter().zip(&d).map(|(w, d)| w * w * d).sum::<f64>() / w.iter().map(|w| w * w).sum::<f64>();
         let plain = d.iter().sum::<f64>() / d.len() as f64;
         assert!(mean.abs() < 0.1 * plain.abs(), "{mean} vs {plain}");
+    }
+
+    #[test]
+    fn a_burnt_out_panel_stands_back_for_a_merged_one() {
+        let (w, h) = (200, 150);
+        let tile = |x0: usize, data: Vec<f32>| Some(Tile { x0, y0: 0, w, h, data, feather: vec![1.0; w * h], noise: 1e-4, cx: 0.0, cy: 0.0, sx: 1.0, sy: 1.0 });
+        // The ordinary panel is clipped in a 60 px square at 90..150 (canvas
+        // 190..250); the merged one covers the canvas up to 220.
+        let square = |x: usize, y: usize| (90..150).contains(&x) && (40..100).contains(&y);
+        let clipped: Vec<f32> = (0..w * h).map(|i| if square(i % w, i / w) { 0.95 } else { 0.01 }).collect();
+        let merged: Vec<f32> = (0..w * h).map(|i| if i % w < 120 { 3.0 } else { f32::NAN }).collect();
+        let mut tiles = vec![tile(100, clipped), tile(200, merged.clone())];
+        tiles[1].as_mut().unwrap().x0 = 100;
+        yield_burnt_out(&mut tiles, &[(false, 0.75), (true, 0.0)], 1);
+        let at = |k: usize, x: usize, y: usize| tiles[k].as_ref().unwrap().feather[y * w + x];
+        assert!(at(0, 110, 70) < 1e-3, "stands back in the core: {}", at(0, 110, 70));
+        assert_eq!(at(0, 140, 70), 1.0, "nothing else covers this");
+        assert_eq!(at(0, 20, 70), 1.0);
+        assert!(tiles[1].as_ref().unwrap().feather.iter().all(|f| *f == 1.0));
+        // Two ordinary panels: nothing changes.
+        let mut plain = vec![tile(0, merged.clone()), tile(0, merged)];
+        yield_burnt_out(&mut plain, &[(false, 0.75), (false, 0.75)], 1);
+        assert!(plain.iter().flatten().all(|t| t.feather.iter().all(|f| *f == 1.0)));
     }
 
     #[test]
